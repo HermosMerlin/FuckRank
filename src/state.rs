@@ -37,6 +37,7 @@ impl State {
                 | (State::Ready, State::Requesting)
                 | (State::Ready, State::Typing)
                 | (State::Typing, State::Ready)
+                | (State::Typing, State::Idle)
                 | (State::Error, State::Idle)
         )
     }
@@ -166,6 +167,16 @@ mod tests {
         sm.transition(State::Ready);
         sm.transition(State::Typing);
         assert!(sm.transition(State::Ready));
+    }
+
+    #[test]
+    fn typing_to_idle() {
+        // 输出中再次按热键：终止输出，直接回到空闲（随后由健康检测拉回就绪）。
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        sm.transition(State::Typing);
+        assert!(sm.transition(State::Idle));
+        assert_eq!(sm.state(), State::Idle);
     }
 
     #[test]

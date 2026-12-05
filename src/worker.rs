@@ -38,6 +38,8 @@ pub struct Shared {
     pub running: Arc<AtomicBool>,
     pub main_tid: AtomicU32,
     epoch: AtomicU64,
+    /// 串行化「输出线程收尾」与「热键终止输出」，避免两者交错把状态写歪。
+    typing_lock: Mutex<()>,
     ws: Mutex<WorkerState>,
 }
 
@@ -61,6 +63,7 @@ impl Shared {
             running,
             main_tid: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
+            typing_lock: Mutex::new(()),
             ws: Mutex::new(WorkerState::default()),
         }
     }
@@ -109,6 +112,7 @@ impl Shared {
             HotkeyAction::Request => self.do_request(None),
             HotkeyAction::StartManual => self.start_manual(),
             HotkeyAction::AutoType => self.do_type(),
+            HotkeyAction::AbortTyping => self.abort_typing(),
             HotkeyAction::Ignore => log::debug!("当前 {}，忽略热键", self.sm.state().name()),
         }
     }
@@ -295,14 +299,47 @@ impl Shared {
                 }
             }
 
-            if this.epoch_unchanged(epoch) {
-                this.clear_answers();
-                let _ = this.tray.send(TrayCmd::SetAnswer(None));
-                this.sm.transition(State::Ready);
-                let _ = this.tray.send(TrayCmd::SetState(State::Ready));
-                log::info!("输出完成，系统就绪");
+            {
+                let _guard = this.typing_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if this.epoch_unchanged(epoch) {
+                    this.clear_answers();
+                    let _ = this.tray.send(TrayCmd::SetAnswer(None));
+                    this.sm.transition(State::Ready);
+                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                    log::info!("输出完成，系统就绪");
+                }
             }
         });
+    }
+
+    /// 输出中再次按热键：终止模拟输出并回到空闲。
+    ///
+    /// 与托盘「强制重置」不同，这里只终止本次输出；回到 IDLE 后由健康检测
+    /// 线程重新拉回 READY，因此不会破坏「健康检测成功后常驻」的设计。
+    pub fn abort_typing(&self) {
+        let _guard = self.typing_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 先作废在途输出：type_text 的 cancel 闭包会尽快停止发送按键。
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+
+        // 手动输出模式没有后台线程，直接清空进度即可。
+        {
+            let mut ws = self.lock_ws();
+            ws.manual_chars.clear();
+            ws.manual_idx = 0;
+            ws.manual_active = false;
+        }
+
+        if !self.sm.transition(State::Idle) {
+            // 输出刚好自然结束，状态已回到 READY：不要覆盖刚完成的答案。
+            log::info!("收到终止请求时输出已结束，忽略");
+            return;
+        }
+
+        self.clear_answers();
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        let _ = self.tray.send(TrayCmd::SetState(State::Idle));
+        log::info!("输出已终止，回到空闲");
     }
 
     pub fn start_manual(&self) {
@@ -419,6 +456,8 @@ pub enum HotkeyAction {
     Request,
     StartManual,
     AutoType,
+    /// 输出中再次按热键：终止本次模拟输出，回到空闲。
+    AbortTyping,
     Ignore,
 }
 
@@ -430,6 +469,7 @@ pub fn hotkey_action(
     typing_mode: &str,
 ) -> HotkeyAction {
     match state {
+        State::Typing => HotkeyAction::AbortTyping,
         State::Ready => {
             if matches!(kind, Some(AnswerKind::Single) | Some(AnswerKind::Boolean)) {
                 // 单选题/判断题只显示，第二次热键重新请求，绝不打字
@@ -498,12 +538,23 @@ mod tests {
 
     #[test]
     fn hotkey_ignored_in_other_states() {
-        for state in [State::Idle, State::Requesting, State::Typing, State::Error] {
+        for state in [State::Idle, State::Requesting, State::Error] {
             assert_eq!(
                 hotkey_action(state, Some(AnswerKind::Code), true, "manual"),
                 HotkeyAction::Ignore,
                 "state={}",
                 state.name()
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_during_typing_aborts() {
+        for typing_mode in ["manual", "auto"] {
+            assert_eq!(
+                hotkey_action(State::Typing, Some(AnswerKind::Code), true, typing_mode),
+                HotkeyAction::AbortTyping,
+                "mode={typing_mode}"
             );
         }
     }
