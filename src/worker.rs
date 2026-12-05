@@ -1,0 +1,475 @@
+//! 业务工作线程 —— 对应 main.py 的 `Worker`。
+//!
+//! 线程模型与原版行为等价：
+//!   - Worker 循环只处理轻量任务；
+//!   - HTTP 请求与自动输出各自在独立线程执行；
+//!   - 强制重置递增 epoch，令在途请求/输出作废，且不会阻塞新请求。
+
+use crate::ai::AIClient;
+use crate::answer::{parse_answer, Answer, AnswerKind};
+use crate::clipboard::safe_paste;
+use crate::config::Config;
+use crate::state::{State, StateMachine};
+use crate::tasks::{TrayCmd, WorkerTask};
+use crate::typer::{prepare_output_text, Typer};
+use crossbeam_channel::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+#[derive(Default)]
+struct WorkerState {
+    cached_answer: String,
+    answer: Option<Answer>,
+    manual_chars: Vec<char>,
+    manual_idx: usize,
+    manual_active: bool,
+}
+
+pub struct Shared {
+    pub config: Config,
+    pub sm: Arc<StateMachine>,
+    pub tray: Sender<TrayCmd>,
+    pub ai: Arc<AIClient>,
+    pub typer: Typer,
+    pub last_clip: Arc<Mutex<String>>,
+    pub running: Arc<AtomicBool>,
+    pub main_tid: AtomicU32,
+    epoch: AtomicU64,
+    ws: Mutex<WorkerState>,
+}
+
+impl Shared {
+    pub fn new(
+        config: Config,
+        sm: Arc<StateMachine>,
+        tray: Sender<TrayCmd>,
+        ai: Arc<AIClient>,
+        last_clip: Arc<Mutex<String>>,
+        running: Arc<AtomicBool>,
+    ) -> Self {
+        let typer = Typer::new(config.clone());
+        Self {
+            config,
+            sm,
+            tray,
+            ai,
+            typer,
+            last_clip,
+            running,
+            main_tid: AtomicU32::new(0),
+            epoch: AtomicU64::new(0),
+            ws: Mutex::new(WorkerState::default()),
+        }
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn epoch_unchanged(&self, epoch: u64) -> bool {
+        self.current_epoch() == epoch
+    }
+
+    fn lock_ws(&self) -> std::sync::MutexGuard<'_, WorkerState> {
+        self.ws.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_answers(&self) {
+        let mut ws = self.lock_ws();
+        ws.cached_answer.clear();
+        ws.answer = None;
+    }
+
+    /// 当前缓存答案正文（测试 / 观测用）。
+    pub fn cached_answer(&self) -> String {
+        self.lock_ws().cached_answer.clone()
+    }
+
+    /// 当前带类型答案（测试 / 观测用）。
+    pub fn answer(&self) -> Option<Answer> {
+        self.lock_ws().answer.clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // 业务动作
+    // -----------------------------------------------------------------------
+
+    pub fn handle_hotkey(self: &Arc<Self>) {
+        let (kind, has_cached) = {
+            let ws = self.lock_ws();
+            (
+                ws.answer.as_ref().map(|a| a.kind),
+                !ws.cached_answer.is_empty(),
+            )
+        };
+        match hotkey_action(self.sm.state(), kind, has_cached, &self.config.typing_mode) {
+            HotkeyAction::Request => self.do_request(None),
+            HotkeyAction::StartManual => self.start_manual(),
+            HotkeyAction::AutoType => self.do_type(),
+            HotkeyAction::Ignore => log::debug!("当前 {}，忽略热键", self.sm.state().name()),
+        }
+    }
+
+    pub fn do_request(self: &Arc<Self>, text: Option<String>) {
+        let epoch = self.current_epoch();
+        if !self.sm.transition(State::Requesting) {
+            return;
+        }
+
+        // 清空旧答案，避免请求期间残留上一题的选择/判断行
+        self.clear_answers();
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+
+        let this = Arc::clone(self);
+        std::thread::spawn(move || this.request_and_apply(epoch, text));
+    }
+
+    fn request_and_apply(self: &Arc<Self>, epoch: u64, text: Option<String>) {
+        let text = match text {
+            Some(t) => t,
+            None => {
+                let t = safe_paste(5, 0.05);
+                // 标记为已见，避免剪贴板监听线程对同一内容重复触发。
+                if let Ok(mut guard) = self.last_clip.lock() {
+                    *guard = t.clone();
+                }
+                t
+            }
+        };
+
+        if text.trim().is_empty() {
+            self.fail_request(epoch, "剪贴板为空或无有效内容");
+            return;
+        }
+
+        let raw = match self.ai.ask(&text) {
+            Ok(raw) => raw,
+            Err(e) => {
+                self.fail_request(epoch, &e);
+                return;
+            }
+        };
+
+        // 请求期间被强制重置：丢弃这次结果，不要覆盖 IDLE / 残留答案
+        if !self.epoch_unchanged(epoch) {
+            log::info!("请求已被强制重置取消，丢弃本次结果");
+            return;
+        }
+        if raw.is_empty() {
+            self.fail_request(epoch, "AI 返回空内容");
+            return;
+        }
+
+        match parse_answer(&raw, &text) {
+            None => {
+                // 选择题/判断题解析失败：保持就绪，不打字，可再按热键重试
+                if !self.epoch_unchanged(epoch) {
+                    return;
+                }
+                self.clear_answers();
+                let _ = self.tray.send(TrayCmd::SetAnswer(None));
+                self.sm.transition(State::Ready);
+                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                log::warn!("答案解析失败或不可显示，保持就绪；请重试");
+            }
+            Some(answer) => {
+                if !self.epoch_unchanged(epoch) {
+                    return;
+                }
+                {
+                    let mut ws = self.lock_ws();
+                    ws.cached_answer = answer.text.clone();
+                    ws.answer = Some(answer.clone());
+                }
+                let _ = self.tray.send(TrayCmd::SetAnswer(Some(answer.clone())));
+                self.sm.transition(State::Ready);
+                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                log::info!(
+                    "答案已就绪: {}，长度 {}",
+                    answer.kind.name(),
+                    answer.text.chars().count()
+                );
+            }
+        }
+    }
+
+    fn fail_request(&self, epoch: u64, message: &str) {
+        if !self.epoch_unchanged(epoch) {
+            log::info!("请求已被强制重置取消，忽略异常: {message}");
+            return;
+        }
+        log::error!("请求失败: {message}");
+        self.clear_answers();
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        self.sm.transition(State::Error);
+        let _ = self.tray.send(TrayCmd::SetState(State::Error));
+    }
+
+    pub fn do_type(self: &Arc<Self>) {
+        if !self.sm.transition(State::Typing) {
+            return;
+        }
+        let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+        let epoch = self.current_epoch();
+
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            // 给输入法/焦点切换留出 2 秒缓冲，避免首字符丢失
+            log::info!("2 秒后开始输出...");
+            std::thread::sleep(Duration::from_secs(2));
+            if !this.epoch_unchanged(epoch) {
+                log::info!("输出已被强制重置取消");
+                return;
+            }
+
+            let text = { this.lock_ws().cached_answer.clone() };
+            if text.is_empty() {
+                log::warn!("缓存为空，无内容可输出");
+            } else {
+                let shared = Arc::clone(&this);
+                let finished = this
+                    .typer
+                    .type_text(&text, &|| !shared.epoch_unchanged(epoch));
+                if !finished {
+                    log::info!("输出已中断，保持空闲");
+                }
+            }
+
+            if this.epoch_unchanged(epoch) {
+                this.clear_answers();
+                let _ = this.tray.send(TrayCmd::SetAnswer(None));
+                this.sm.transition(State::Ready);
+                let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                log::info!("输出完成，系统就绪");
+            }
+        });
+    }
+
+    pub fn start_manual(&self) {
+        if !self.sm.transition(State::Typing) {
+            return;
+        }
+        let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+
+        let text = { self.lock_ws().cached_answer.clone() };
+        let text = prepare_output_text(&self.config, &text);
+        let chars: Vec<char> = text.chars().collect();
+
+        let mut ws = self.lock_ws();
+        ws.manual_chars = chars;
+        ws.manual_idx = 0;
+        ws.manual_active = true;
+        log::info!("进入手动输出模式，按 a-z 逐字输出，ESC 终止");
+    }
+
+    pub fn type_next_char(&self) {
+        let next = {
+            let mut ws = self.lock_ws();
+            if !ws.manual_active {
+                return;
+            }
+            let mut idx = ws.manual_idx;
+            let next = advance_manual(&ws.manual_chars, &mut idx);
+            ws.manual_idx = idx;
+            next
+        };
+
+        match next {
+            None => self.terminate_manual(),
+            Some(ch) => {
+                self.typer.type_char(ch);
+                let done = {
+                    let ws = self.lock_ws();
+                    ws.manual_idx >= ws.manual_chars.len()
+                };
+                if done {
+                    self.terminate_manual();
+                }
+            }
+        }
+    }
+
+    pub fn terminate_manual(&self) {
+        {
+            let mut ws = self.lock_ws();
+            if !ws.manual_active {
+                return;
+            }
+            ws.manual_active = false;
+            ws.manual_chars.clear();
+            ws.manual_idx = 0;
+            ws.cached_answer.clear();
+            ws.answer = None;
+        }
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        self.sm.transition(State::Ready);
+        let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+        log::info!("手动输出完成");
+    }
+
+    pub fn force_reset(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut ws = self.lock_ws();
+            ws.cached_answer.clear();
+            ws.answer = None;
+            ws.manual_chars.clear();
+            ws.manual_idx = 0;
+            ws.manual_active = false;
+        }
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        self.sm.force_reset();
+        let _ = self.tray.send(TrayCmd::SetState(State::Idle));
+    }
+
+    /// 退出：停止所有后台循环，并让主线程的消息循环退出。
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.tray.send(TrayCmd::Stop);
+        let tid = self.main_tid.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Worker 主循环。
+pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
+    while let Ok(task) = rx.recv() {
+        match task {
+            WorkerTask::HandleHotkey => shared.handle_hotkey(),
+            WorkerTask::Request(text) => shared.do_request(text),
+            WorkerTask::TypeNextChar => shared.type_next_char(),
+            WorkerTask::TerminateManual => shared.terminate_manual(),
+            WorkerTask::ForceReset => shared.force_reset(),
+            WorkerTask::Quit => {
+                shared.shutdown();
+                break;
+            }
+        }
+    }
+    log::info!("Worker 线程结束");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HotkeyAction {
+    Request,
+    StartManual,
+    AutoType,
+    Ignore,
+}
+
+/// 纯决策：热键按下后应该做什么。
+pub fn hotkey_action(
+    state: State,
+    kind: Option<AnswerKind>,
+    has_cached: bool,
+    typing_mode: &str,
+) -> HotkeyAction {
+    match state {
+        State::Ready => {
+            if matches!(kind, Some(AnswerKind::Single) | Some(AnswerKind::Boolean)) {
+                // 单选题/判断题只显示，第二次热键重新请求，绝不打字
+                HotkeyAction::Request
+            } else if has_cached {
+                if typing_mode == "manual" {
+                    HotkeyAction::StartManual
+                } else {
+                    HotkeyAction::AutoType
+                }
+            } else {
+                HotkeyAction::Request
+            }
+        }
+        _ => HotkeyAction::Ignore,
+    }
+}
+
+/// 纯逻辑：手动模式取下一个字符。
+pub fn advance_manual(chars: &[char], idx: &mut usize) -> Option<char> {
+    if *idx >= chars.len() {
+        return None;
+    }
+    let ch = chars[*idx];
+    *idx += 1;
+    Some(ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_choice_re_requests() {
+        for kind in [AnswerKind::Single, AnswerKind::Boolean] {
+            assert_eq!(
+                hotkey_action(State::Ready, Some(kind), true, "manual"),
+                HotkeyAction::Request
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_code_manual_starts_manual() {
+        assert_eq!(
+            hotkey_action(State::Ready, Some(AnswerKind::Code), true, "manual"),
+            HotkeyAction::StartManual
+        );
+    }
+
+    #[test]
+    fn hotkey_code_auto_types() {
+        assert_eq!(
+            hotkey_action(State::Ready, Some(AnswerKind::Code), true, "auto"),
+            HotkeyAction::AutoType
+        );
+    }
+
+    #[test]
+    fn hotkey_ready_without_cache_requests() {
+        assert_eq!(
+            hotkey_action(State::Ready, None, false, "manual"),
+            HotkeyAction::Request
+        );
+    }
+
+    #[test]
+    fn hotkey_ignored_in_other_states() {
+        for state in [State::Idle, State::Requesting, State::Typing, State::Error] {
+            assert_eq!(
+                hotkey_action(state, Some(AnswerKind::Code), true, "manual"),
+                HotkeyAction::Ignore,
+                "state={}",
+                state.name()
+            );
+        }
+    }
+
+    #[test]
+    fn advance_manual_returns_chars_in_order() {
+        let chars: Vec<char> = "abc".chars().collect();
+        let mut idx = 0;
+        assert_eq!(advance_manual(&chars, &mut idx), Some('a'));
+        assert_eq!(idx, 1);
+        assert_eq!(advance_manual(&chars, &mut idx), Some('b'));
+        assert_eq!(advance_manual(&chars, &mut idx), Some('c'));
+        assert_eq!(idx, 3);
+        assert_eq!(advance_manual(&chars, &mut idx), None);
+        assert_eq!(idx, 3);
+    }
+
+    #[test]
+    fn advance_manual_handles_multibyte() {
+        let chars: Vec<char> = "中a".chars().collect();
+        let mut idx = 0;
+        assert_eq!(advance_manual(&chars, &mut idx), Some('中'));
+        assert_eq!(advance_manual(&chars, &mut idx), Some('a'));
+        assert_eq!(advance_manual(&chars, &mut idx), None);
+    }
+}

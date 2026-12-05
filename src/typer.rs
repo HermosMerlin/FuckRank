@@ -1,0 +1,245 @@
+//! 键盘模拟 —— 对应 main.py 的 `Typer`。
+//!
+//! - 直接调用 `SendInput` 注入 Unicode 字符；
+//! - 输出 `{` 后按 `End` + `Backspace` 删除编辑器自动补全的 `}`；
+//! - 输出前强制英文键盘布局，结束后恢复；
+//! - 支持可取消的逐字输出（强制重置时中断）。
+
+use crate::config::Config;
+use rand::Rng;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_END,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
+};
+
+const EN_US_LAYOUT: isize = 0x0409_0409;
+
+pub fn get_foreground_layout() -> isize {
+    unsafe {
+        let hwnd: HWND = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        GetKeyboardLayout(tid).0 as isize
+    }
+}
+
+pub fn set_foreground_layout(hkl: isize) {
+    unsafe {
+        let hwnd: HWND = GetForegroundWindow();
+        let _ = PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    let mut input: INPUT = unsafe { std::mem::zeroed() };
+    input.r#type = INPUT_KEYBOARD;
+    input.Anonymous = INPUT_0 {
+        ki: KEYBDINPUT {
+            wVk: vk,
+            wScan: scan,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: 0,
+        },
+    };
+    input
+}
+
+fn send_inputs(inputs: &[INPUT]) {
+    unsafe {
+        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_unicode(ch: char) {
+    let mut buf = [0u16; 2];
+    for unit in ch.encode_utf16(&mut buf) {
+        let down = key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE);
+        let up = key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+        send_inputs(&[down, up]);
+    }
+}
+
+fn press_vk(vk: VIRTUAL_KEY, extended: bool) {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let down = key_input(vk, 0, flags);
+    let up = key_input(vk, 0, flags | KEYEVENTF_KEYUP);
+    send_inputs(&[down, up]);
+}
+
+/// optimized 模式下去掉每行前导空格，让编辑器自动缩进接管。
+pub fn prepare_output_text(config: &Config, text: &str) -> String {
+    if config.output_mode == "optimized" {
+        text.lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        text.to_string()
+    }
+}
+
+pub struct Typer {
+    config: Config,
+}
+
+impl Typer {
+    pub fn new(config: Config) -> Self {
+        Self { config }
+    }
+
+    /// 输出单个字符，不含延迟和布局切换。
+    pub fn type_char(&self, ch: char) {
+        send_unicode(ch);
+        // editor_auto_brace：输出 { 后删除编辑器自动补全的 }
+        if ch == '{' && self.config.editor_auto_brace {
+            press_vk(VK_END, true);
+            press_vk(VK_BACK, false);
+        }
+    }
+
+    /// 在前台窗口模拟逐字输入；`cancel` 返回 true 时立即停止并返回 false。
+    pub fn type_text(&self, text: &str, cancel: &dyn Fn() -> bool) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+
+        let prepared = prepare_output_text(&self.config, text);
+        let base_delay = self.config.typing_delay_ms as f64 / 1000.0;
+        let jitter = if self.config.typing_jitter {
+            self.config.typing_jitter_range_ms as f64 / 1000.0
+        } else {
+            0.0
+        };
+
+        let original = get_foreground_layout();
+        if original != EN_US_LAYOUT {
+            set_foreground_layout(EN_US_LAYOUT);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let result = self.type_loop(&prepared, base_delay, jitter, cancel);
+
+        if original != EN_US_LAYOUT {
+            set_foreground_layout(original);
+        }
+        result
+    }
+
+    fn type_loop(
+        &self,
+        text: &str,
+        base_delay: f64,
+        jitter: f64,
+        cancel: &dyn Fn() -> bool,
+    ) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let total = chars.len();
+        let mut rng = rand::thread_rng();
+
+        for (i, &ch) in chars.iter().enumerate() {
+            if cancel() {
+                log::info!("输出被中断，剩余 {} 字符未输出", total - i);
+                return false;
+            }
+            self.type_char(ch);
+
+            let mut delay = base_delay;
+            if jitter > 0.0 {
+                delay += rng.gen_range(-jitter..jitter);
+            }
+
+            // 智能停顿：根据字符类型乘不同倍数
+            if ch == '\n' {
+                if self.config.long_pause_enabled
+                    && rng.gen::<f64>() < self.config.long_pause_chance
+                {
+                    // 长思考：随机 3–12 秒（模拟停下来想代码结构）
+                    let long_ms = rng
+                        .gen_range(self.config.long_pause_min_ms..=self.config.long_pause_max_ms);
+                    delay = long_ms as f64 / 1000.0;
+                    log::info!("长思考停顿 {:.1}s", delay);
+                } else {
+                    delay *= 6.0;
+                }
+            } else if ".}])".contains(ch) {
+                delay *= 3.0;
+            } else if ",;".contains(ch) {
+                delay *= 2.0;
+            } else if ch == ' ' {
+                delay *= 1.5;
+            }
+
+            delay = delay.max(0.01);
+            if !sleep_unless_cancelled(delay, cancel) {
+                log::info!("输出被中断");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn sleep_unless_cancelled(delay: f64, cancel: &dyn Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs_f64(delay);
+    loop {
+        if cancel() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return !cancel();
+        }
+        let remaining = deadline - now;
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(output_mode: &str) -> Config {
+        Config {
+            output_mode: output_mode.to_string(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn optimized_strips_leading_whitespace() {
+        assert_eq!(
+            prepare_output_text(&config("optimized"), "    int a;\n        int b;"),
+            "int a;\nint b;"
+        );
+    }
+
+    #[test]
+    fn raw_preserves_leading_whitespace() {
+        assert_eq!(
+            prepare_output_text(&config("raw"), "    int a;"),
+            "    int a;"
+        );
+    }
+
+    #[test]
+    fn optimized_keeps_inner_indentation_only_at_line_start() {
+        // 行内空格（单词之间）必须保留，只删行首空白。
+        assert_eq!(
+            prepare_output_text(&config("optimized"), "  if (a) { b(); }"),
+            "if (a) { b(); }"
+        );
+    }
+
+    #[test]
+    fn empty_text_is_prepared_to_empty() {
+        assert_eq!(prepare_output_text(&config("optimized"), ""), "");
+    }
+}

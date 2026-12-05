@@ -43,3 +43,6 @@ COPILOT.md
 .cursor/
 .github/copilot-instructions.md
 .opencode/
+
+# Rust build output
+target/

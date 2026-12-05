@@ -1,0 +1,115 @@
+//! 应用入口 —— 对应 main.py 的 `App`。
+
+use crate::ai::AIClient;
+use crate::clipboard_watch;
+use crate::config::Config;
+use crate::hotkey;
+use crate::state::{State, StateMachine};
+use crate::tasks::{TrayCmd, WorkerTask};
+use crate::tray;
+use crate::worker::{self, Shared};
+use crossbeam_channel::unbounded;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+
+pub fn run() -> Result<(), String> {
+    let config = Config::load("config.json");
+    let sm = Arc::new(StateMachine::new());
+    let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
+    let (worker_tx, worker_rx) = unbounded::<WorkerTask>();
+    let running = Arc::new(AtomicBool::new(true));
+    let last_clip = Arc::new(Mutex::new(String::new()));
+
+    // 状态变更联动托盘
+    {
+        let tx = tray_tx.clone();
+        sm.set_on_change(Some(Arc::new(move |state| {
+            let _ = tx.send(TrayCmd::SetState(state));
+        })));
+    }
+
+    let ai = Arc::new(AIClient::new(config.clone()));
+    let shared = Arc::new(Shared::new(
+        config.clone(),
+        sm.clone(),
+        tray_tx.clone(),
+        ai.clone(),
+        last_clip.clone(),
+        running.clone(),
+    ));
+    shared
+        .main_tid
+        .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+
+    // 托盘线程
+    {
+        let reset_tx = worker_tx.clone();
+        let quit_tx = worker_tx.clone();
+        std::thread::spawn(move || tray::run(tray_rx, reset_tx, quit_tx));
+    }
+
+    // Worker 线程
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || worker::run(shared, worker_rx));
+    }
+
+    // 后台 API 健康检测
+    {
+        let shared = shared.clone();
+        let running = running.clone();
+        std::thread::spawn(move || health_check_loop(shared, running));
+    }
+
+    // 新增功能：剪贴板定时监听（config.json 开关）
+    if config.clipboard_watch_enabled {
+        let ai = ai.clone();
+        let sm = sm.clone();
+        let tx = worker_tx.clone();
+        let running = running.clone();
+        let last_clip = last_clip.clone();
+        let interval = config.clipboard_watch_interval_ms;
+        std::thread::spawn(move || clipboard_watch::run(ai, sm, tx, interval, running, last_clip));
+    } else {
+        log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
+    }
+
+    log::info!("C Helper 已启动，按 Ctrl+Alt+G 开始");
+    // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
+    hotkey::run(sm, worker_tx, config.typing_mode == "manual")?;
+
+    // 消息循环退出后收尾
+    running.store(false, Ordering::SeqCst);
+    let _ = tray_tx.send(TrayCmd::Stop);
+    std::thread::sleep(Duration::from_millis(100));
+    log::info!("C Helper 已退出");
+    Ok(())
+}
+
+fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
+    while running.load(Ordering::Relaxed) {
+        let state = shared.sm.state();
+        // 只在灰色(IDLE)或红色(ERROR)时执行检测，避免干扰业务
+        if state != State::Idle && state != State::Error {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+
+        log::info!("正在检测 API...");
+        let (ok, message) = shared.ai.health_check();
+        if ok {
+            log::info!("[OK] {message}");
+            // 检测成功后不能退出：强制重置会把状态打回 IDLE，
+            // 而 IDLE -> READY 只能由这里驱动。
+            shared.sm.transition(State::Ready);
+        } else {
+            log::error!("[FAIL] {message}");
+            shared.sm.transition(State::Error);
+            log::info!("10 秒后重新检测...");
+            std::thread::sleep(Duration::from_secs(10));
+            shared.sm.transition(State::Idle);
+        }
+    }
+}

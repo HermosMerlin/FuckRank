@@ -1,18 +1,20 @@
-' Silent startup for C Helper - no console window
-' Double-click to run in background
+' Silent startup for C Helper (Rust) - no console window.
+' Double-click to run in background.
 
 Set WshShell = WScript.CreateObject("WScript.Shell")
 Set FSO = CreateObject("Scripting.FileSystemObject")
 
-Dim ProjectPath
-ProjectPath = FSO.GetParentFolderName(WScript.ScriptFullName)
-WshShell.CurrentDirectory = ProjectPath
+Dim ProjectDir, ExePath
+ProjectDir = FSO.GetParentFolderName(WScript.ScriptFullName)
+WshShell.CurrentDirectory = ProjectDir
 
-If Not FSO.FileExists(".venv\Scripts\pythonw.exe") Then
-    WshShell.Run "cmd /c uv venv", 0, True
-    WshShell.Run "cmd /c .venv\Scripts\activate.bat && uv pip install -e .", 0, True
+ExePath = ProjectDir & "\target\release\c_helper.exe"
+If Not FSO.FileExists(ExePath) Then
+    WshShell.Run "cmd /c build.bat", 0, True
 End If
 
-Dim cmd
-cmd = "cmd /c .venv\Scripts\pythonw.exe -m c_helper.main 2>> runtime.log"
-WshShell.Run cmd, 0, False
+If Not FSO.FileExists(ExePath) Then
+    MsgBox "c_helper.exe not found. Build failed; run build.bat manually.", 16, "C Helper"
+Else
+    WshShell.Run "cmd /c """ & ExePath & """ 2>> runtime.log", 0, False
+End If

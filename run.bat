@@ -2,41 +2,24 @@
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
-echo ==========================================
-echo    C Helper Launcher
-echo ==========================================
-
-if not exist ".venv\Scripts\python.exe" (
-    echo [INFO] Virtual environment not found, initializing...
-    uv venv
-    if errorlevel 1 (
-        echo [ERROR] Failed to create venv. Is uv installed?
-        pause
-        exit /b 1
-    )
-    call .venv\Scripts\activate.bat
-    uv pip install -e ".[dev]"
-    if errorlevel 1 (
-        echo [ERROR] Failed to install dependencies
-        pause
-        exit /b 1
-    )
-    echo [OK] Environment ready
-) else (
-    call .venv\Scripts\activate.bat
+call "%~dp0build.bat"
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
 
 if not exist "config.json" (
-    echo [INFO] config.json not found, will auto-generate on first run.
+    echo [INFO] config.json not found, it will be auto-generated on first run.
     echo [INFO] After startup, edit config.json to fill in your api_key,
-    echo [INFO] then right-click the tray icon and select "强制重置为空闲".
+    echo [INFO] then right-click the tray icon and select reset-to-idle.
 )
 
-echo [INFO] Starting C Helper...
-echo [INFO] Press Ctrl+Alt+G to trigger, right-click tray icon to exit
+echo.
+echo [INFO] Starting C Helper (Rust)...
+echo [INFO] Press Ctrl+Alt+G to trigger, right-click tray icon to exit.
 echo.
 
-.venv\Scripts\python -m c_helper.main
+target\release\c_helper.exe
 set EXITCODE=%errorlevel%
 
 echo.

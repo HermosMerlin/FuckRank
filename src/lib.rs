@@ -1,0 +1,38 @@
+//! C Helper — Rust 重写版。
+//!
+//! 模块划分对照原 Python 版本：
+//!   - [`config`]  ← core.py `Config`
+//!   - [`answer`]  ← core.py `Answer` / `AnswerKind` / `parse_answer`
+//!   - [`state`]   ← core.py `State` / `StateMachine`
+//!   - [`icon`]    ← core.py `IconRenderer`
+//!   - [`ai`]      ← main.py `AIClient`
+//!   - [`typer`]   ← main.py `Typer`
+//!   - [`clipboard`] ← main.py `safe_paste`
+//!   - [`tray`]    ← main.py `TrayManager`
+//!   - [`worker`]  ← main.py `Worker`
+//!   - [`hotkey`]  ← main.py `HotkeyManager`
+//!   - [`app`]     ← main.py `App`
+//!   - [`clipboard_watch`] ← 新增：剪贴板定时监听
+
+pub mod answer;
+pub mod config;
+pub mod icon;
+pub mod state;
+pub mod tasks;
+
+#[cfg(windows)]
+pub mod ai;
+#[cfg(windows)]
+pub mod app;
+#[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
+pub mod clipboard_watch;
+#[cfg(windows)]
+pub mod hotkey;
+#[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
+pub mod typer;
+#[cfg(windows)]
+pub mod worker;

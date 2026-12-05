@@ -1,0 +1,29 @@
+//! 线程间消息类型。
+
+use crate::answer::Answer;
+use crate::state::State;
+
+/// 投递给 Worker 线程的任务。
+#[derive(Debug, Clone)]
+pub enum WorkerTask {
+    /// 热键 Ctrl+Alt+G 触发。
+    HandleHotkey,
+    /// 发起一次请求。`None` 表示重新读取剪贴板；`Some(text)` 表示使用监听线程传来的文本。
+    Request(Option<String>),
+    /// 手动打字模式：输出下一个字符。
+    TypeNextChar,
+    /// 手动打字模式：ESC 终止。
+    TerminateManual,
+    /// 强制重置为空闲。
+    ForceReset,
+    /// 退出程序。
+    Quit,
+}
+
+/// 投递给托盘线程的命令。
+#[derive(Debug, Clone)]
+pub enum TrayCmd {
+    SetState(State),
+    SetAnswer(Option<Answer>),
+    Stop,
+}

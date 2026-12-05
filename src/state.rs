@@ -1,0 +1,207 @@
+//! 状态机 —— 对应 core.py 的 `State` / `StateMachine`。
+
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum State {
+    /// 空闲（灰色）—— 正在检测 API
+    Idle,
+    /// 请求中（黄色）—— 正在向 AI 请求答案
+    Requesting,
+    /// 已就绪（绿色）—— 系统就绪 / 答案已缓存
+    Ready,
+    /// 输出中（蓝色）—— 正在输出答案
+    Typing,
+    /// 错误（红色）—— API 检测 / 请求失败
+    Error,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Idle => "IDLE",
+            State::Requesting => "REQUESTING",
+            State::Ready => "READY",
+            State::Typing => "TYPING",
+            State::Error => "ERROR",
+        }
+    }
+
+    fn can_transition_to(self, target: State) -> bool {
+        matches!(
+            (self, target),
+            (State::Idle, State::Ready)
+                | (State::Idle, State::Error)
+                | (State::Requesting, State::Ready)
+                | (State::Requesting, State::Error)
+                | (State::Ready, State::Requesting)
+                | (State::Ready, State::Typing)
+                | (State::Typing, State::Ready)
+                | (State::Error, State::Idle)
+        )
+    }
+}
+
+type Callback = Arc<dyn Fn(State) + Send + Sync>;
+
+/// 线程安全的状态机。
+pub struct StateMachine {
+    state: Mutex<State>,
+    on_change: Mutex<Option<Callback>>,
+}
+
+impl Default for StateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateMachine {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State::Idle),
+            on_change: Mutex::new(None),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 尝试状态转换，成功返回 true。
+    pub fn transition(&self, target: State) -> bool {
+        let current = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.can_transition_to(target) {
+                log::debug!("无效转换: {} -> {}", guard.name(), target.name());
+                return false;
+            }
+            *guard = target;
+            target
+        };
+        log::info!("状态切换: {}", current.name());
+        self.notify(current);
+        true
+    }
+
+    pub fn set_on_change(&self, callback: Option<Callback>) {
+        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = callback;
+    }
+
+    /// 强制回到 IDLE（灰色，重新检测）。
+    pub fn force_reset(&self) {
+        let old = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = *guard;
+            *guard = State::Idle;
+            old
+        };
+        log::info!("强制重置: {} -> IDLE", old.name());
+        self.notify(State::Idle);
+    }
+
+    fn notify(&self, state: State) {
+        // 先克隆出 Arc 再释放锁，回调里即使再次访问状态机也不会死锁。
+        let callback = self
+            .on_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = callback {
+            cb(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_to_ready() {
+        let sm = StateMachine::new();
+        assert_eq!(sm.state(), State::Idle);
+        assert!(sm.transition(State::Ready));
+        assert_eq!(sm.state(), State::Ready);
+    }
+
+    #[test]
+    fn idle_to_error() {
+        let sm = StateMachine::new();
+        assert!(sm.transition(State::Error));
+    }
+
+    #[test]
+    fn error_to_idle() {
+        let sm = StateMachine::new();
+        sm.transition(State::Error);
+        assert!(sm.transition(State::Idle));
+    }
+
+    #[test]
+    fn requesting_to_ready() {
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        sm.transition(State::Requesting);
+        assert!(sm.transition(State::Ready));
+    }
+
+    #[test]
+    fn ready_to_requesting() {
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        assert!(sm.transition(State::Requesting));
+    }
+
+    #[test]
+    fn ready_to_typing() {
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        assert!(sm.transition(State::Typing));
+    }
+
+    #[test]
+    fn typing_to_ready() {
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        sm.transition(State::Typing);
+        assert!(sm.transition(State::Ready));
+    }
+
+    #[test]
+    fn idle_cannot_requesting() {
+        let sm = StateMachine::new();
+        assert!(!sm.transition(State::Requesting));
+        assert_eq!(sm.state(), State::Idle);
+    }
+
+    #[test]
+    fn requesting_to_error() {
+        let sm = StateMachine::new();
+        sm.transition(State::Ready);
+        sm.transition(State::Requesting);
+        assert!(sm.transition(State::Error));
+    }
+
+    #[test]
+    fn force_reset_to_idle() {
+        let sm = StateMachine::new();
+        sm.transition(State::Error);
+        sm.force_reset();
+        assert_eq!(sm.state(), State::Idle);
+    }
+
+    #[test]
+    fn on_change_callback() {
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let sink = changes.clone();
+        let sm = StateMachine::new();
+        sm.set_on_change(Some(Arc::new(move |s| sink.lock().unwrap().push(s))));
+        sm.transition(State::Ready);
+        sm.transition(State::Requesting);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![State::Ready, State::Requesting]
+        );
+    }
+}
