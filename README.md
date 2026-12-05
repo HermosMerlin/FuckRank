@@ -1,195 +1,159 @@
-# fuckRank — Rust 重写版
+# fuckRank
 
-分支：`feat/rust-rewrite`
+Windows 托盘工具：把剪贴板里的题目发给任意 OpenAI 兼容的 Chat API，并把答案直接输入到当前窗口。
 
-这个分支是**替换式重写**：仓库根目录就是 Rust 工程，Python 实现只保留在 `main` 分支。
-切到 `feat/rust-rewrite` 时看到的是纯 Rust 代码，不会再和 Python 目录并存。
+## 功能
 
-- `main`：原 Python 版本（仅保留在 `main`）
-- `feat/rust-rewrite`：Rust 工程（`Cargo.toml`、`src/*.rs`、Rust 版 `run.bat`）
-- 根目录 `config.json` 两个分支共用（已 gitignore）
+- 全局热键 `Ctrl+Alt+G`：请求答案 / 终止输出。
+- 代码题答案自动模拟键盘输入；单选题、判断题只在托盘图标上显示答案。
+- 可选的剪贴板监听：定时检查剪贴板，自动判断是不是题目并生成答案。
+- 兼容 OpenAI Chat Completions（`/chat/completions`），健康检查使用 `/models`。
+- 输出语言可配置（`answer_language`，默认 `C++`）。
+- 可调打字延迟、抖动、长停顿、缩进模式和编辑器自动补全大括号处理。
+- 强制重置会立即作废在途请求和输出。
 
----
+## 环境要求
 
-## 1. 功能对齐
+- Windows 10/11
+- Rust（MSVC toolchain）
+- 一个 OpenAI 兼容 API（`base_url`、`model`、`api_key`）
 
-| Python（main） | Rust（本分支） | 说明 |
-|---|---|---|
-| `core.Config` | `config::Config` | 缺文件 / 空文件 / 坏 JSON 自动重建模板；旧配置自动补新字段 |
-| `Answer` / `AnswerKind` / `parse_answer` | `answer::*` | `[[CHOICE:A]]`、`[[BOOL:T/F]]`、`[[CODE]]`、`[[UNSUPPORTED]]`、全角/大小写 |
-| `State` / `StateMachine` | `state::*` | IDLE/REQUESTING/READY/TYPING/ERROR 与全部合法流转 |
-| `IconRenderer` | `icon::*` | 16×16 RGBA 云朵、状态点、四选一答案行、判断两点 |
-| `AIClient` | `ai::*` | 兼容 OpenAI 的 `/chat/completions`、`/models` 健康检测、K&R/优化模式、围栏清洗、大括号平衡、重试 |
-| `Typer` | `typer::*` | `SendInput` 逐字输出、随机抖动、智能停顿、`{` 后删自动补全、强制/恢复英文布局、可取消 |
-| `safe_paste` | `clipboard::*` | 剪贴板读取 + 指数退避重试 |
-| `TrayManager` | `tray::*` | 托盘图标 / tooltip / 右键菜单（强制重置、退出） |
-| `Worker` | `worker::*` | 热键决策、请求、自动输出、手动模式、强制重置、epoch 失效 |
-| `HotkeyManager` | `hotkey::*` | `WH_KEYBOARD_LL`、Ctrl+Alt+G、手动模式拦截 a–z / ESC、注入事件放行 |
-| `App` | `app::*` | 线程编排、健康检测、信号/退出 |
-| —— | `clipboard_watch::*` | **新增：剪贴板定时监听** |
-
-与原版一致的关键行为：
-
-- 代码题：收到答案后**自动开始模拟输出**（不用再按一次热键确认）；输出中再按热键即可终止并回到 IDLE
-- 单选/判断题：只在托盘显示答案，**绝不**自动点选或打字；第二次热键是重新请求
-- 多选 / E 选项 / 5 个以上选项：软失败，保持 READY，不输出
-- 强制重置：递增 epoch，作废在途请求/输出，回到 IDLE，健康检测自动拉回 READY
-- 健康检测线程检测成功后**不退出**，持续负责 IDLE → READY
-
-### 输出答案语言（`answer_language`）
-
-`config.json` 中只保留 `answer_language` 作为提示词相关设置，默认 `"C++"`，可设为 `"C"`、`"C++"`、`"Python"`、`"Java"` 等：
-
-```json
-{
-  "answer_language": "C++"
-}
-```
-
-提示词是内置的：只让模型“解答题目、直接输出答案”，语言段用 `answer_language` 填充；如果题目示例中的代码语言，或题目要求使用的语言，与配置不同，**一律以 `answer_language` 为准**。
-
----
-
-## 2. 新增功能：剪贴板定时监听
-
-每隔固定时间读取一次剪贴板：
-
-1. 与上次内容比较，**只有变化才继续**；
-2. 调用 LLM 判定「是否为需要作答的题目 + 题型」；
-3. 判定通过后生成答案：程序题会**自动开始模拟输出**（`typing_mode` 为 `manual` 时进入逐字待命），
-   不想要输出就按热键终止；选择题/判断题只在托盘显示，不打字。
-
-### 配置（根目录 `config.json`）
-
-```json
-{
-  "clipboard_watch_enabled": true,
-  "clipboard_watch_interval_ms": 1500,
-  "clipboard_watch_process_existing": true
-}
-```
-
-- `clipboard_watch_enabled`：功能开关，默认 `true`
-- `clipboard_watch_interval_ms`：轮询间隔（毫秒），默认 `1500`，最小按 100ms 运行
-- `clipboard_watch_process_existing`：启动时是否立即检查剪贴板现有内容，默认 `true`。
-  这样你“先复制题目、再启动程序”也能触发；设为 `false` 则只监听启动后的新变化。
-
-> 如果已有旧版 `config.json`，程序启动时会自动把这三个字段补进去并写回（保留你原有的所有配置）。
-> 启用后，剪贴板变化会发送给模型做一次分类；如果不希望任何剪贴板内容进入模型，请把
-> `clipboard_watch_enabled` 设为 `false`。
-
-### 判定与触发规则
-
-- **只有 READY（绿色）时复制的新内容才送去判定**。检测到变化后会立即进入 REQUESTING（黄色），再让模型判定题型；判定为 `NO` / 多选 / 失败时回到 READY。
-- **REQUESTING / TYPING 期间复制的内容直接忽略，不排队**。避免答案还没返回、或还在输出时，被下一次复制触发的新请求覆盖掉当前答案。
-- IDLE / ERROR 期间复制的内容会暂存，等状态恢复 READY 后再处理（覆盖“先复制、再启动”的场景）。
-- 分类器输出：`[[YES:CODE]]` / `[[YES:SINGLE]]` / `[[YES:BOOL]]` / `[[YES:MULTI]]` / `[[NO]]`
-- 只有 `CODE` / `SINGLE` / `BOOL` 会继续生成答案
-- `MULTI`、`NO`、分类失败：不生成答案，托盘恢复绿色
-- `clipboard_watch_process_existing=true` 时，启动后会先检查一次当前剪贴板
-- 手动热键处理过的内容会同步标记为「已见」，不会重复触发
-- 关键日志（`runtime.log`）：`检测到剪贴板更新`、`忽略本次复制，不排队`、`暂存，就绪后处理`、`自动检查剪贴板`、`题目判定为 ...`、`读取剪贴板失败`
-
-### 剪贴板标记（控制“什么才算新复制”）
-
-监听开启时，程序会在以下时刻往剪贴板写入一个标记（`[[fuckRank-marker]] <毫秒时间戳>`）：
-
-| 时刻 | 作用 |
-|---|---|
-| API 健康检查完成、进入 READY | 启动后清掉“启动前复制的内容”，只认之后的复制 |
-| 代码答案输出完成（自动 / 手动） | 答案已给出，再复制同一道题可重新抽卡 |
-| 输出被热键终止 / 托盘强制重置为空闲 | 作废当前输出后，同样可以复制同一道题重来 |
-
-监听线程识别到标记时只把它记为“已见内容”，**不会**送去模型判定。因此：
-
-- 启动前复制的题目不会被当成启动后的新动作（配合 `clipboard_watch_process_existing=false`）；
-- 对答案不满意时，重新复制**同一道题**也会触发，因为中间隔了一个标记。
-
-> 标记只在 `clipboard_watch_enabled=true` 时写入；关闭监听不会改动你的剪贴板。
-
----
-
-## 3. 编译
-
-需要 Windows + Rust（MSVC toolchain 或可用的链接器）。
+## 构建
 
 ```bat
 cargo build --release
 ```
 
-产物：`target\release\fuckRank.exe`（单文件，无运行时依赖）。
+也可以直接运行 `build.bat`。如果 `cargo` 不在 `PATH`，它会到 `%USERPROFILE%\.rustup\toolchains\*\bin` 下查找。
 
-如果 `cargo` 不在 PATH，但本机已有 toolchain，可使用：
+产物：`target\release\fuckRank.exe`。
 
-```bat
-build.bat
+## 配置
+
+程序读取当前工作目录下的 `config.json`。文件不存在时会在首次启动自动生成；填好 `api_key` 后重启生效。`config.json` 已加入 `.gitignore`，不要提交。
+
+```json
+{
+  "api_key": "",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-4o-mini",
+  "answer_language": "C++",
+  "typing_mode": "manual",
+  "clipboard_watch_enabled": true
+}
 ```
 
-它会自动在 `%USERPROFILE%\.rustup\toolchains\*\bin` 下寻找 `cargo`。
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `api_key` | `""` | API 密钥 |
+| `base_url` | `""` | 例如 `https://api.openai.com/v1` |
+| `model` | `""` | 模型名 |
+| `answer_language` | `"C++"` | 生成代码使用的语言；与题目要求冲突时以此为准 |
+| `typing_mode` | `"manual"` | `manual`：按 a–z 逐字输出；`auto`：自动逐字输出 |
+| `typing_delay_ms` | `300` | 字符之间的基础延迟 |
+| `typing_jitter` | `true` | 是否启用随机抖动 |
+| `typing_jitter_range_ms` | `100` | 抖动范围（± 毫秒） |
+| `long_pause_enabled` | `true` | 换行时是否随机长停顿 |
+| `long_pause_chance` | `0.3` | 长停顿触发概率 |
+| `long_pause_min_ms` | `3000` | 长停顿下限 |
+| `long_pause_max_ms` | `12000` | 长停顿上限 |
+| `output_mode` | `"optimized"` | `optimized` 去掉每行前导空白，交给编辑器自动缩进；`raw` 原样输出 |
+| `editor_auto_brace` | `true` | 输入 `{` 后删除编辑器自动补全的 `}` |
+| `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
+| `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
+| `clipboard_watch_process_existing` | `true` | 启动时是否检查剪贴板现有内容 |
 
-## 4. 运行
+## 使用
 
 ```bat
-run.bat            :: 前台运行，看日志
-start-hidden.vbs   :: 无窗口后台运行，日志写入 runtime.log
+run.bat            :: 前台运行，直接看日志
+start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
 ```
 
-或直接：
+热键行为：
 
-```bat
-cargo run --release
-```
+| 当前状态 | 按 `Ctrl+Alt+G` |
+|---|---|
+| READY，没有缓存答案 | 读取剪贴板并发起请求 |
+| READY，缓存的是选择题/判断题答案 | 重新请求 |
+| TYPING | 终止模拟输出，回到 IDLE（健康检测随后拉回 READY） |
+| IDLE / REQUESTING / ERROR | 忽略 |
 
-配置读的是**当前工作目录**下的 `config.json`；脚本都会把工作目录切到仓库根目录。
+代码题答案返回后会自动开始输出，不需要再按一次热键：
 
-## 5. 测试
+- `typing_mode=auto`：延迟 2 秒后逐字输入。
+- `typing_mode=manual`：进入逐字模式，按 a–z 输出下一个字符，ESC 结束，热键终止并回到 IDLE。
+
+选择题、判断题只更新托盘图标，不会点选或打字。多选题、E 选项或 5 个以上选项不生成答案。
+
+托盘状态：灰 = IDLE，黄 = REQUESTING，绿 = READY，蓝 = TYPING，红 = ERROR。右键菜单可以强制重置或退出。
+
+## 剪贴板监听
+
+`clipboard_watch_enabled=true` 时，程序每隔 `clipboard_watch_interval_ms` 读取一次剪贴板：
+
+1. 内容与上次相同则跳过；
+2. 交给模型判定题型（`[[YES:CODE]]` / `[[YES:SINGLE]]` / `[[YES:BOOL]]` / `[[YES:MULTI]]` / `[[NO]]`）；
+3. `CODE` 自动生成并输出答案，`SINGLE` / `BOOL` 只显示在托盘，其余忽略。
+
+触发规则：
+
+- 只在 READY 时处理新内容；检测到变化立刻进入 REQUESTING。
+- REQUESTING / TYPING 期间复制的内容会被忽略并消费，不会排队。
+- IDLE / ERROR 期间复制的内容会暂存，等回到 READY 后处理。
+- `clipboard_watch_process_existing=true` 时，启动后会额外检查一次剪贴板现有内容。
+
+**剪贴板标记**：监听开启时，程序会在「健康检查完成」「答案输出完成」「强制回到 IDLE」三个时刻往剪贴板写入 `[[fuckRank-marker]] <时间戳>`。监听线程会把标记当作已见内容跳过，因此：
+
+- 重新复制同一道题也能再次触发，适合对答案不满意时重新生成；
+- 把 `clipboard_watch_process_existing` 设为 `false`，就只响应启动后新复制的题目。
+
+标记会覆盖剪贴板内容；关闭监听时不会写入标记。
+
+**隐私**：开启监听后，剪贴板文本会发送到配置的 API 做题型判定。不希望内容离开本机时请关闭该功能。
+
+## 测试
 
 ```bat
 cargo test
+cargo clippy --all-targets
 ```
 
-覆盖：
+单元测试覆盖配置、答案解析、状态机、图标、提示词、打字逻辑和剪贴板判定；集成测试使用假 HTTP 客户端，不联网。
 
-- 配置默认值 / 坏文件重建 / 新字段迁移
-- 答案解析（代码、单选、判断、多选、全角、大小写、无标记软失败）
-- 状态机全部合法/非法流转与回调
-- 图标像素：四选一位置、判断左右、状态点、答案行只在 READY
-- AI：请求体、协议最后一条、围栏清洗、大括号平衡、重试、健康检测、分类解析
-- 键盘输出：optimized 去行首缩进 / raw 保留缩进
-- 热键：Ctrl+Alt+G、手动模式 a–z/ESC 拦截、注入事件与自动模式放行
-- 手动模式逐字推进（含多字节字符）
-- 剪贴板监听：变化检测、重复内容只触发一次、读取失败带原因
-- 状态决策：READY 才触发；REQUESTING/TYPING 期间复制被忽略且不排队；IDLE/ERROR 暂存到就绪
-- 启动处理现有内容 / 只监听新变化
-- **端到端**：自动检查立即进入 REQUESTING → 判定为代码题 → 生成答案 → 缓存并回到 READY；判定 `NO` / 多选 → 不生成答案并回到 READY
+## 实现要点
 
-## 6. 线程模型
+- 主线程：`WH_KEYBOARD_LL` 钩子 + Windows 消息循环。
+- 托盘线程：图标与菜单消息泵。
+- Worker 线程：channel 收任务；HTTP 请求和自动输出各自起临时线程。
+- 健康检测线程：IDLE / ERROR 时请求 `/models`，成功后持续负责 IDLE → READY。
+- 剪贴板监听线程：轮询、分类、投递任务。
+- `AtomicU64` epoch 用于强制重置时作废在途请求和输出。
+- 换行通过 `VK_RETURN` 发送；`KEYEVENTF_UNICODE` 的 `\n` 在多数编辑器里不会换行。
 
+## 目录
+
+```text
+src/
+├── main.rs / lib.rs
+├── config.rs            配置加载与迁移
+├── ai.rs                提示词、API 客户端、题型分类
+├── answer.rs            答案标记解析
+├── state.rs             状态机
+├── icon.rs              托盘图标绘制
+├── typer.rs             键盘模拟
+├── clipboard.rs         剪贴板读写与标记
+├── clipboard_watch.rs   剪贴板监听
+├── hotkey.rs            全局热键
+├── tray.rs              托盘
+├── worker.rs            业务线程
+├── app.rs               线程编排与健康检查
+└── tasks.rs             线程间消息
+tests/
+├── clipboard_feature.rs 监听链路端到端
+└── output_control.rs    输出终止与标记保护
 ```
-主线程        WH_KEYBOARD_LL 钩子 + Windows 消息循环（必须主线程）
-托盘线程      TrayIcon 创建 + 消息泵 + 菜单事件
-Worker 线程   channel 收任务；HTTP / 自动输出各自 spawn 临时线程
-健康检测线程  IDLE/ERROR 时检测 /models
-监听线程      定时读取剪贴板 → 分类 → 投递 Request
-```
 
-- 钩子回调只做判定和 `send`，绝不阻塞
-- 所有共享状态用 `Arc<Mutex<_>>` / `crossbeam-channel`
-- 强制重置通过 `AtomicU64` epoch 让在途请求/输出失效
+## License
 
-## 7. 目录
-
-```
-.
-├── Cargo.toml / Cargo.lock
-├── build.bat / run.bat / start-hidden.vbs
-├── src/
-│   ├── main.rs / lib.rs
-│   ├── config.rs / answer.rs / state.rs / icon.rs
-│   ├── ai.rs / typer.rs / clipboard.rs
-│   ├── tray.rs / hotkey.rs / worker.rs / app.rs
-│   ├── tasks.rs              # 线程间消息
-│   └── clipboard_watch.rs    # 新增功能
-└── tests/
-    └── clipboard_feature.rs  # 端到端
-```
+MIT
