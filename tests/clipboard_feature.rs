@@ -1,11 +1,9 @@
-//! 端到端验证新增的剪贴板监听链路：
-//! 剪贴板变化 → LLM 判定为题目 → Worker 生成答案 → 缓存并回到 READY。
+//! 端到端验证剪贴板监听的自动检查链路：
+//! 检测到变化 → Worker 立即进入 REQUESTING → LLM 判定题型 → 生成答案 / 回到 READY。
 //!
-//! 用假 HTTP 层替代真实模型，用 `handle_snapshot` 替代真实轮询线程，
-//! 因此测试不联网、不触碰真实键鼠。
+//! 用假 HTTP 层替代真实模型，因此测试不联网、不触碰真实键鼠。
 
-use c_helper_rust::ai::{AIClient, HttpClient, HttpError, HttpResponse, QuestionClass};
-use c_helper_rust::clipboard_watch::{handle_snapshot, WatchDecision};
+use c_helper_rust::ai::{AIClient, HttpClient, HttpError, HttpResponse};
 use c_helper_rust::config::Config;
 use c_helper_rust::state::{State, StateMachine};
 use c_helper_rust::tasks::{TrayCmd, WorkerTask};
@@ -15,7 +13,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct FakeHttp;
+struct FakeHttp {
+    classify_content: &'static str,
+    answer_content: &'static str,
+}
 
 impl HttpClient for FakeHttp {
     fn request(
@@ -23,13 +24,24 @@ impl HttpClient for FakeHttp {
         _method: &str,
         _url: &str,
         _headers: &[(String, String)],
-        _body: Option<&str>,
+        body: Option<&str>,
         _connect_timeout_secs: u64,
         _read_timeout_secs: u64,
     ) -> Result<HttpResponse, HttpError> {
+        let request_body = body.unwrap_or("");
+        // 分类请求的 system prompt 里包含“题目识别器”。
+        let content = if request_body.contains("题目识别器") {
+            self.classify_content
+        } else {
+            self.answer_content
+        };
+        let body = serde_json::json!({
+            "choices": [{"message": {"content": content}}]
+        })
+        .to_string();
         Ok(HttpResponse {
             status: 200,
-            body: r#"{"choices":[{"message":{"content":"int main() { return 0; }"}}]}"#.to_string(),
+            body,
             retry_after: None,
         })
     }
@@ -53,16 +65,24 @@ fn config() -> Config {
         typing_mode: "manual".to_string(),
         clipboard_watch_enabled: true,
         clipboard_watch_interval_ms: 100,
+        clipboard_watch_process_existing: true,
     }
 }
 
-#[test]
-fn clipboard_change_flows_through_classification_and_generation() {
+type WorkerFixture = (
+    Arc<Shared>,
+    Arc<StateMachine>,
+    crossbeam_channel::Sender<WorkerTask>,
+    crossbeam_channel::Receiver<TrayCmd>,
+    std::thread::JoinHandle<()>,
+);
+
+fn start_worker(http: FakeHttp) -> WorkerFixture {
     let sm = Arc::new(StateMachine::new());
     assert!(sm.transition(State::Ready));
 
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
-    let ai = Arc::new(AIClient::with_http(config(), Arc::new(FakeHttp), 0));
+    let ai = Arc::new(AIClient::with_http(config(), Arc::new(http), 0));
     let running = Arc::new(AtomicBool::new(true));
     let last_clip = Arc::new(Mutex::new(String::new()));
     let shared = Arc::new(Shared::new(
@@ -76,25 +96,22 @@ fn clipboard_change_flows_through_classification_and_generation() {
 
     let (tx, rx) = unbounded::<WorkerTask>();
     let worker_shared = shared.clone();
-    let worker_handle = std::thread::spawn(move || worker::run(worker_shared, rx));
+    let handle = std::thread::spawn(move || worker::run(worker_shared, rx));
+    (shared, sm, tx, tray_rx, handle)
+}
 
-    // 1) 监听线程视角：剪贴板出现变化，分类器判定为代码题。
-    let mut last_seen = String::new();
-    let decision = handle_snapshot(
-        &mut last_seen,
-        "写一个 C 程序，输出 hello world",
-        sm.state(),
-        |_| Ok(QuestionClass::Code),
-    );
-    let text = match decision {
-        WatchDecision::Request(text) => text,
-        WatchDecision::Ignore => panic!("应当判定为需要作答的题目"),
-    };
+#[test]
+fn auto_check_question_generates_answer() {
+    let (shared, sm, tx, tray_rx, handle) = start_worker(FakeHttp {
+        classify_content: "[[YES:CODE]]",
+        answer_content: "int main() { return 0; }",
+    });
 
-    // 2) 把判定结果交给 Worker（与真实监听线程一致）。
-    tx.send(WorkerTask::Request(Some(text))).unwrap();
+    tx.send(WorkerTask::AutoCheck(
+        "写一个 C 程序，输出 hello world".to_string(),
+    ))
+    .unwrap();
 
-    // 3) 等待生成并缓存答案。
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && shared.cached_answer().is_empty() {
         std::thread::sleep(Duration::from_millis(20));
@@ -102,10 +119,11 @@ fn clipboard_change_flows_through_classification_and_generation() {
 
     assert_eq!(shared.cached_answer(), "int main() { return 0; }");
     assert_eq!(sm.state(), State::Ready);
-    let answer = shared.answer().expect("应缓存带类型答案");
-    assert_eq!(answer.kind, c_helper_rust::answer::AnswerKind::Code);
+    assert_eq!(
+        shared.answer().expect("应缓存带类型答案").kind,
+        c_helper_rust::answer::AnswerKind::Code
+    );
 
-    // 4) 托盘应收到 REQUESTING → READY 与答案更新。
     let mut states = Vec::new();
     let mut saw_answer = false;
     while let Ok(cmd) = tray_rx.try_recv() {
@@ -120,16 +138,62 @@ fn clipboard_change_flows_through_classification_and_generation() {
     assert!(saw_answer, "托盘应收到答案");
 
     tx.send(WorkerTask::Quit).unwrap();
-    worker_handle.join().unwrap();
+    handle.join().unwrap();
 }
 
 #[test]
-fn non_question_never_reaches_worker() {
-    let sm = Arc::new(StateMachine::new());
-    sm.transition(State::Ready);
-    let mut last_seen = String::new();
-    let decision = handle_snapshot(&mut last_seen, "一段普通的文字", sm.state(), |_| {
-        Ok(QuestionClass::NotQuestion)
+fn auto_check_non_question_returns_to_ready_without_answer() {
+    let (shared, sm, tx, tray_rx, handle) = start_worker(FakeHttp {
+        classify_content: "[[NO]]",
+        answer_content: "SHOULD NOT BE USED",
     });
-    assert_eq!(decision, WatchDecision::Ignore);
+
+    tx.send(WorkerTask::AutoCheck("一段普通的文字".to_string()))
+        .unwrap();
+
+    // Worker 会先发 REQUESTING（黄色），判定 NO 后再发 READY。
+    let mut saw_requesting = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tray_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(TrayCmd::SetState(State::Requesting)) => saw_requesting = true,
+            Ok(TrayCmd::SetState(State::Ready)) if saw_requesting => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_requesting, "自动检查必须立刻进入 REQUESTING");
+    assert!(shared.cached_answer().is_empty());
+    assert_eq!(sm.state(), State::Ready);
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn auto_check_multi_choice_is_not_answered() {
+    let (shared, sm, tx, tray_rx, handle) = start_worker(FakeHttp {
+        classify_content: "[[YES:MULTI]]",
+        answer_content: "SHOULD NOT BE USED",
+    });
+
+    tx.send(WorkerTask::AutoCheck("多选题".to_string()))
+        .unwrap();
+
+    let mut saw_requesting = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tray_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(TrayCmd::SetState(State::Requesting)) => saw_requesting = true,
+            Ok(TrayCmd::SetState(State::Ready)) if saw_requesting => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_requesting);
+    assert!(shared.cached_answer().is_empty());
+    assert_eq!(sm.state(), State::Ready);
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
 }

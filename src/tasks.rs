@@ -10,6 +10,9 @@ pub enum WorkerTask {
     HandleHotkey,
     /// 发起一次请求。`None` 表示重新读取剪贴板；`Some(text)` 表示使用监听线程传来的文本。
     Request(Option<String>),
+    /// 新增：剪贴板监听检测到变化。立即进入 REQUESTING（黄色），
+    /// 先让 LLM 判定题型，判定通过后再生成答案。
+    AutoCheck(String),
     /// 手动打字模式：输出下一个字符。
     TypeNextChar,
     /// 手动打字模式：ESC 终止。

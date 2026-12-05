@@ -51,25 +51,30 @@
 ```json
 {
   "clipboard_watch_enabled": true,
-  "clipboard_watch_interval_ms": 1500
+  "clipboard_watch_interval_ms": 1500,
+  "clipboard_watch_process_existing": true
 }
 ```
 
 - `clipboard_watch_enabled`：功能开关，默认 `true`
 - `clipboard_watch_interval_ms`：轮询间隔（毫秒），默认 `1500`，最小按 100ms 运行
+- `clipboard_watch_process_existing`：启动时是否立即检查剪贴板现有内容，默认 `true`。
+  这样你“先复制题目、再启动程序”也能触发；设为 `false` 则只监听启动后的新变化。
 
-> 如果已有旧版 `config.json`，程序启动时会自动把这两个字段补进去并写回（保留你原有的所有配置）。
+> 如果已有旧版 `config.json`，程序启动时会自动把这三个字段补进去并写回（保留你原有的所有配置）。
 > 启用后，剪贴板变化会发送给模型做一次分类；如果不希望任何剪贴板内容进入模型，请把
 > `clipboard_watch_enabled` 设为 `false`。
 
 ### 判定与触发规则
 
+- 检测到剪贴板变化后**立即进入 REQUESTING（黄色）**，再让模型判定题型；判定为 `NO` / 多选 / 失败时回到 READY（绿色）
 - 分类器输出：`[[YES:CODE]]` / `[[YES:SINGLE]]` / `[[YES:BOOL]]` / `[[YES:MULTI]]` / `[[NO]]`
 - 只有 `CODE` / `SINGLE` / `BOOL` 会继续生成答案
-- `MULTI`、`NO`、分类失败：不发请求
+- `MULTI`、`NO`、分类失败：不生成答案，托盘恢复绿色
 - 只在状态为 **READY** 时触发，避免打断请求/输出，也避免 API 未就绪时浪费调用
-- 启动时把当前剪贴板记为「已见」，不会对启动前残留的内容自动作答
+- `clipboard_watch_process_existing=true` 时，启动后会先检查一次当前剪贴板
 - 手动热键处理过的内容会同步标记为「已见」，不会重复触发
+- 关键日志（`runtime.log`）：`检测到剪贴板更新`、`自动检查剪贴板`、`题目判定为 ...`、`读取剪贴板失败`
 
 ---
 
@@ -122,8 +127,9 @@ cargo test
 - 键盘输出：optimized 去行首缩进 / raw 保留缩进
 - 热键：Ctrl+Alt+G、手动模式 a–z/ESC 拦截、注入事件与自动模式放行
 - 手动模式逐字推进（含多字节字符）
-- 剪贴板监听：变化检测、非题目/多选/非 READY 不触发、重复内容只触发一次
-- **端到端**：剪贴板变化 → 判定为代码题 → 生成答案 → 缓存并回到 READY
+- 剪贴板监听：变化检测、重复内容只触发一次、读取失败带原因
+- 启动处理现有内容 / 只监听新变化
+- **端到端**：自动检查立即进入 REQUESTING → 判定为代码题 → 生成答案 → 缓存并回到 READY；判定 `NO` / 多选 → 不生成答案并回到 READY
 
 ## 6. 线程模型
 

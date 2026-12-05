@@ -128,6 +128,62 @@ impl Shared {
         std::thread::spawn(move || this.request_and_apply(epoch, text));
     }
 
+    /// 新增：剪贴板监听触发的自动检查。
+    ///
+    /// 先进入 REQUESTING（托盘立刻变黄），再在独立线程里判定题型；
+    /// 判定通过后复用 `request_and_apply` 生成答案，否则回到 READY。
+    pub fn auto_check(self: &Arc<Self>, text: String) {
+        if self.sm.state() != State::Ready {
+            log::info!(
+                "自动检查：当前状态 {}，跳过（{} 字符）",
+                self.sm.state().name(),
+                text.chars().count()
+            );
+            return;
+        }
+        let epoch = self.current_epoch();
+        if !self.sm.transition(State::Requesting) {
+            return;
+        }
+        self.clear_answers();
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+        log::info!(
+            "自动检查剪贴板（{} 字符），正在判定题型",
+            text.chars().count()
+        );
+
+        let this = Arc::clone(self);
+        std::thread::spawn(move || match this.ai.classify(&text) {
+            Ok(class) if class.should_answer() => {
+                if !this.epoch_unchanged(epoch) {
+                    log::info!("自动检查已被强制重置取消");
+                    return;
+                }
+                log::info!("题目判定为 {}，开始生成答案", class.name());
+                this.request_and_apply(epoch, Some(text));
+            }
+            Ok(class) => {
+                if !this.epoch_unchanged(epoch) {
+                    return;
+                }
+                log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
+                if this.sm.transition(State::Ready) {
+                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                }
+            }
+            Err(e) => {
+                if !this.epoch_unchanged(epoch) {
+                    return;
+                }
+                log::warn!("题目判定失败: {e}；回到就绪，可重新复制题目重试");
+                if this.sm.transition(State::Ready) {
+                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                }
+            }
+        });
+    }
+
     fn request_and_apply(self: &Arc<Self>, epoch: u64, text: Option<String>) {
         let text = match text {
             Some(t) => t,
@@ -345,6 +401,7 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
         match task {
             WorkerTask::HandleHotkey => shared.handle_hotkey(),
             WorkerTask::Request(text) => shared.do_request(text),
+            WorkerTask::AutoCheck(text) => shared.auto_check(text),
             WorkerTask::TypeNextChar => shared.type_next_char(),
             WorkerTask::TerminateManual => shared.terminate_manual(),
             WorkerTask::ForceReset => shared.force_reset(),

@@ -2,10 +2,17 @@
 
 use std::time::Duration;
 
+/// 单次读取剪贴板文本，失败时返回带原因的字符串（用于日志）。
+pub fn try_paste_result() -> Result<String, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
+    clipboard
+        .get_text()
+        .map_err(|e| format!("读取剪贴板文本失败: {e}"))
+}
+
 /// 单次读取剪贴板文本；失败返回 `None`。
 pub fn try_paste() -> Option<String> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    clipboard.get_text().ok()
+    try_paste_result().ok()
 }
 
 /// 读取剪贴板文本，带指数退避重试。失败返回空串。

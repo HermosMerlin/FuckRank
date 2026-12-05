@@ -3,13 +3,16 @@
 //! 流程：
 //!   1. 每隔 `clipboard_watch_interval_ms` 读取一次剪贴板；
 //!   2. 与上次内容比较，只有发生变化才继续；
-//!   3. 让 LLM 判定“是否为需要作答的题目 + 题型”；
-//!   4. 判定通过后，向 Worker 投递 `Request(Some(text))`，复用原有请求流程生成答案。
+//!   3. 把变化内容交给 Worker；Worker 立即进入 REQUESTING（黄色），
+//!      再让 LLM 判定“是否为需要作答的题目 + 题型”；
+//!   4. 判定通过后，复用原有请求流程生成答案。
 //!
-//! 仅在 READY 状态下触发，避免打断请求/输出，也避免 API 未就绪时浪费调用。
+//! 配置：
+//!   - `clipboard_watch_enabled`          总开关
+//!   - `clipboard_watch_interval_ms`      轮询间隔
+//!   - `clipboard_watch_process_existing` 启动时是否立即检查剪贴板现有内容
 
-use crate::ai::{AIClient, QuestionClass};
-use crate::clipboard::try_paste;
+use crate::clipboard::try_paste_result;
 use crate::state::{State, StateMachine};
 use crate::tasks::WorkerTask;
 use crossbeam_channel::Sender;
@@ -30,83 +33,128 @@ pub fn detect_change(last_seen: &mut String, snapshot: &str) -> Option<String> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum WatchDecision {
-    Ignore,
-    Request(String),
-}
-
-/// 纯逻辑：给定一次剪贴板快照，决定是否要发起请求。
-pub fn handle_snapshot<F>(
-    last_seen: &mut String,
-    snapshot: &str,
-    state: State,
-    classify: F,
-) -> WatchDecision
-where
-    F: FnOnce(&str) -> Result<QuestionClass, String>,
-{
-    let Some(changed) = detect_change(last_seen, snapshot) else {
-        return WatchDecision::Ignore;
-    };
-    if state != State::Ready {
-        log::debug!("剪贴板有更新，但状态为 {}，跳过", state.name());
-        return WatchDecision::Ignore;
-    }
-    match classify(&changed) {
-        Ok(class) if class.should_answer() => {
-            log::info!("剪贴板题目判定为 {}，开始生成答案", class.name());
-            WatchDecision::Request(changed)
-        }
-        Ok(class) => {
-            log::debug!("剪贴板内容判定为 {}，不生成答案", class.name());
-            WatchDecision::Ignore
-        }
-        Err(e) => {
-            log::warn!("剪贴板题目判定失败: {e}");
-            WatchDecision::Ignore
-        }
-    }
-}
-
 /// 监听线程主体。
 pub fn run(
-    ai: Arc<AIClient>,
     sm: Arc<StateMachine>,
     tx: Sender<WorkerTask>,
     interval_ms: u64,
     running: Arc<AtomicBool>,
     last_clip: Arc<Mutex<String>>,
+    process_existing: bool,
 ) {
     let interval = Duration::from_millis(interval_ms.max(100));
 
-    // 启动时把当前剪贴板记为“已见”，避免一启动就自动作答启动前残留的内容。
-    if let Some(text) = try_paste() {
-        if let Ok(mut guard) = last_clip.lock() {
-            *guard = text;
+    // 启动基线：
+    // - process_existing=true：启动时检查当前剪贴板；若状态还不是 READY，
+    //   不写入 last_clip，让下面的轮询在 READY 后处理它。
+    // - process_existing=false：直接记为已见，只监听启动后的新变化。
+    match try_paste_result() {
+        Ok(text) => {
+            if process_existing {
+                if text.trim().is_empty() {
+                    if let Ok(mut guard) = last_clip.lock() {
+                        *guard = text;
+                    }
+                    log::info!(
+                        "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
+                        interval.as_millis()
+                    );
+                } else if sm.state() == State::Ready {
+                    if let Ok(mut guard) = last_clip.lock() {
+                        *guard = text.clone();
+                    }
+                    log::info!(
+                        "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符，立即检查",
+                        interval.as_millis(),
+                        text.chars().count()
+                    );
+                    let _ = tx.send(WorkerTask::AutoCheck(text));
+                } else {
+                    // 不写入 last_clip：轮询会在状态变为 READY 后把它当作变化处理。
+                    log::info!(
+                        "剪贴板监听已启动（间隔 {}ms）；启动时状态为 {}，现有剪贴板将在就绪后处理",
+                        interval.as_millis(),
+                        sm.state().name()
+                    );
+                }
+            } else {
+                if let Ok(mut guard) = last_clip.lock() {
+                    *guard = text.clone();
+                }
+                log::info!(
+                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符已记为已见",
+                    interval.as_millis(),
+                    text.chars().count()
+                );
+            }
         }
+        Err(e) => log::warn!("启动时读取剪贴板失败: {e}"),
     }
 
-    log::info!("剪贴板监听已启动，间隔 {}ms", interval.as_millis());
+    let mut read_failures: u64 = 0;
+    let mut pending_logged: Option<String> = None;
     while running.load(Ordering::Relaxed) {
         std::thread::sleep(interval);
         if !running.load(Ordering::Relaxed) {
             break;
         }
-        let Some(snapshot) = try_paste() else {
-            continue;
+
+        let snapshot = match try_paste_result() {
+            Ok(text) => {
+                if read_failures > 0 {
+                    log::info!("剪贴板读取已恢复");
+                    read_failures = 0;
+                }
+                text
+            }
+            Err(e) => {
+                read_failures += 1;
+                // 首次失败立刻提示，之后每分钟（约 40 次）提示一次，避免刷屏。
+                if read_failures == 1 || read_failures.is_multiple_of(40) {
+                    log::warn!("读取剪贴板失败（连续 {read_failures} 次）: {e}");
+                }
+                continue;
+            }
         };
-        let decision = {
-            let mut guard = match last_clip.lock() {
+
+        let is_changed = {
+            let guard = match last_clip.lock() {
                 Ok(g) => g,
                 Err(_) => continue,
             };
-            handle_snapshot(&mut guard, &snapshot, sm.state(), |text| ai.classify(text))
+            guard.as_str() != snapshot
         };
-        if let WatchDecision::Request(text) = decision {
-            if tx.send(WorkerTask::Request(Some(text))).is_err() {
-                break;
+        if !is_changed {
+            continue;
+        }
+
+        // 非 READY 时不消费这次变化：不更新 last_clip，等状态恢复后再处理。
+        if sm.state() != State::Ready {
+            if !snapshot.trim().is_empty() && pending_logged.as_deref() != Some(snapshot.as_str()) {
+                log::info!(
+                    "检测到剪贴板更新（{} 字符），但当前状态为 {}；就绪后处理",
+                    snapshot.chars().count(),
+                    sm.state().name()
+                );
+                pending_logged = Some(snapshot.clone());
             }
+            continue;
+        }
+        pending_logged = None;
+
+        if let Ok(mut guard) = last_clip.lock() {
+            *guard = snapshot.clone();
+        }
+        if snapshot.trim().is_empty() {
+            continue;
+        }
+
+        log::info!(
+            "检测到剪贴板更新（{} 字符），交给 Worker 判定题型",
+            snapshot.chars().count()
+        );
+        if tx.send(WorkerTask::AutoCheck(snapshot)).is_err() {
+            break;
         }
     }
     log::info!("剪贴板监听已停止");
@@ -115,7 +163,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn unchanged_snapshot_is_ignored() {
@@ -145,88 +192,9 @@ mod tests {
     }
 
     #[test]
-    fn changed_and_ready_and_question_requests() {
-        let mut last = String::new();
-        let decision = handle_snapshot(&mut last, "写一个 C 程序", State::Ready, |_| {
-            Ok(QuestionClass::Code)
-        });
-        assert_eq!(
-            decision,
-            WatchDecision::Request("写一个 C 程序".to_string())
-        );
-    }
-
-    #[test]
-    fn non_question_does_not_request() {
-        let mut last = String::new();
-        let called = Cell::new(false);
-        let decision = handle_snapshot(&mut last, "随便一段文字", State::Ready, |_| {
-            called.set(true);
-            Ok(QuestionClass::NotQuestion)
-        });
-        assert_eq!(decision, WatchDecision::Ignore);
-        assert!(called.get(), "分类器应被调用");
-    }
-
-    #[test]
-    fn unsupported_question_does_not_request() {
-        let mut last = String::new();
-        let decision = handle_snapshot(&mut last, "多选题", State::Ready, |_| {
-            Ok(QuestionClass::Unsupported)
-        });
-        assert_eq!(decision, WatchDecision::Ignore);
-    }
-
-    #[test]
-    fn classifies_single_and_boolean() {
-        for class in [QuestionClass::Single, QuestionClass::Boolean] {
-            let mut last = String::new();
-            let decision = handle_snapshot(&mut last, "题目", State::Ready, move |_| Ok(class));
-            assert!(matches!(decision, WatchDecision::Request(_)));
-        }
-    }
-
-    #[test]
-    fn skips_classification_when_not_ready() {
-        for state in [State::Idle, State::Requesting, State::Typing, State::Error] {
-            let mut last = String::new();
-            let called = Cell::new(false);
-            let decision = handle_snapshot(&mut last, "题目", state, |_| {
-                called.set(true);
-                Ok(QuestionClass::Code)
-            });
-            assert_eq!(decision, WatchDecision::Ignore, "state={}", state.name());
-            assert!(
-                !called.get(),
-                "非 READY 不应调用分类器，state={}",
-                state.name()
-            );
-        }
-    }
-
-    #[test]
-    fn classifier_error_does_not_request() {
-        let mut last = String::new();
-        let decision = handle_snapshot(&mut last, "题目", State::Ready, |_| {
-            Err("network down".to_string())
-        });
-        assert_eq!(decision, WatchDecision::Ignore);
-    }
-
-    #[test]
     fn repeated_snapshot_only_triggers_once() {
         let mut last = String::new();
-        assert!(matches!(
-            handle_snapshot(&mut last, "题目", State::Ready, |_| Ok(
-                QuestionClass::Code
-            )),
-            WatchDecision::Request(_)
-        ));
-        assert_eq!(
-            handle_snapshot(&mut last, "题目", State::Ready, |_| Ok(
-                QuestionClass::Code
-            )),
-            WatchDecision::Ignore
-        );
+        assert_eq!(detect_change(&mut last, "题目"), Some("题目".to_string()));
+        assert_eq!(detect_change(&mut last, "题目"), None);
     }
 }

@@ -15,6 +15,11 @@ use std::time::Duration;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 pub fn run() -> Result<(), String> {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    log::info!("C Helper (Rust) 启动中；工作目录: {cwd}");
+
     let config = Config::load("config.json");
     let sm = Arc::new(StateMachine::new());
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
@@ -65,18 +70,25 @@ pub fn run() -> Result<(), String> {
 
     // 新增功能：剪贴板定时监听（config.json 开关）
     if config.clipboard_watch_enabled {
-        let ai = ai.clone();
         let sm = sm.clone();
         let tx = worker_tx.clone();
         let running = running.clone();
         let last_clip = last_clip.clone();
         let interval = config.clipboard_watch_interval_ms;
-        std::thread::spawn(move || clipboard_watch::run(ai, sm, tx, interval, running, last_clip));
+        let process_existing = config.clipboard_watch_process_existing;
+        log::info!(
+            "剪贴板监听配置: 间隔 {}ms，启动时处理现有内容={}",
+            interval,
+            process_existing
+        );
+        std::thread::spawn(move || {
+            clipboard_watch::run(sm, tx, interval, running, last_clip, process_existing)
+        });
     } else {
         log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
     }
 
-    log::info!("C Helper 已启动，按 Ctrl+Alt+G 开始");
+    log::info!("C Helper (Rust) 已启动，按 Ctrl+Alt+G 开始");
     // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
     hotkey::run(sm, worker_tx, config.typing_mode == "manual")?;
 
@@ -84,7 +96,7 @@ pub fn run() -> Result<(), String> {
     running.store(false, Ordering::SeqCst);
     let _ = tray_tx.send(TrayCmd::Stop);
     std::thread::sleep(Duration::from_millis(100));
-    log::info!("C Helper 已退出");
+    log::info!("C Helper (Rust) 已退出");
     Ok(())
 }
 
