@@ -282,6 +282,13 @@ impl Shared {
                     answer.kind.name(),
                     answer.text.chars().count()
                 );
+
+                // 新行为：程序题答案就绪后直接开始模拟输出，无需再按热键确认；
+                // 不想输入时按热键终止（TYPING -> IDLE）。
+                if answer.kind == AnswerKind::Code {
+                    log::info!("程序题答案已就绪，自动进入模拟输出");
+                    self.start_output();
+                }
             }
         }
     }
@@ -296,6 +303,15 @@ impl Shared {
         let _ = self.tray.send(TrayCmd::SetAnswer(None));
         self.sm.transition(State::Error);
         let _ = self.tray.send(TrayCmd::SetState(State::Error));
+    }
+
+    /// 按 `typing_mode` 开始模拟输出（auto = 立即逐字输出，manual = 逐字待命）。
+    fn start_output(self: &Arc<Self>) {
+        if self.config.typing_mode == "manual" {
+            self.start_manual();
+        } else {
+            self.do_type();
+        }
     }
 
     pub fn do_type(self: &Arc<Self>) {

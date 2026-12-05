@@ -113,12 +113,15 @@ fn auto_check_question_generates_answer() {
     .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && shared.cached_answer().is_empty() {
+    while Instant::now() < deadline
+        && (shared.cached_answer().is_empty() || sm.state() != State::Typing)
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
 
     assert_eq!(shared.cached_answer(), "int main() { return 0; }");
-    assert_eq!(sm.state(), State::Ready);
+    // 新行为：程序题答案就绪后自动进入模拟输出（manual 模式为逐字待命）。
+    assert_eq!(sm.state(), State::Typing);
     assert_eq!(
         shared.answer().expect("应缓存带类型答案").kind,
         fuckrank::answer::AnswerKind::Code
@@ -135,7 +138,33 @@ fn auto_check_question_generates_answer() {
     }
     assert!(states.contains(&State::Requesting), "states={states:?}");
     assert!(states.contains(&State::Ready), "states={states:?}");
+    assert!(states.contains(&State::Typing), "states={states:?}");
     assert!(saw_answer, "托盘应收到答案");
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn choice_answer_does_not_start_typing() {
+    let (shared, sm, tx, _tray_rx, handle) = start_worker(FakeHttp {
+        classify_content: "[[YES:SINGLE]]",
+        answer_content: "[[CHOICE:A]]",
+    });
+
+    tx.send(WorkerTask::AutoCheck("单选题 A.1 B.2 C.3 D.4".to_string()))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (shared.answer().is_none() || sm.state() != State::Ready) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(sm.state(), State::Ready, "选择题只显示答案，不进入输出");
+    assert_eq!(
+        shared.answer().expect("应缓存选择题答案").kind,
+        fuckrank::answer::AnswerKind::Single
+    );
 
     tx.send(WorkerTask::Quit).unwrap();
     handle.join().unwrap();
