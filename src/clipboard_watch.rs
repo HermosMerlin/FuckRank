@@ -3,14 +3,16 @@
 //! 流程：
 //!   1. 每隔 `clipboard_watch_interval_ms` 读取一次剪贴板；
 //!   2. 与上次内容比较，只有发生变化才继续；
-//!   3. 把变化内容交给 Worker；Worker 立即进入 REQUESTING（黄色），
-//!      再让 LLM 判定“是否为需要作答的题目 + 题型”；
-//!   4. 判定通过后，复用原有请求流程生成答案。
+//!   3. 按当前状态决定怎么处理这次变化：
+//!      - READY：立即交给 Worker 判定题型并生成答案；
+//!      - REQUESTING / TYPING：正在等答案或正在输出，**忽略本次复制、不排队**，
+//!        避免答案返回/输出完成前被新请求覆盖；
+//!      - IDLE / ERROR：暂存最新内容，等状态恢复 READY 后再判定。
 //!
 //! 配置：
 //!   - `clipboard_watch_enabled`          总开关
 //!   - `clipboard_watch_interval_ms`      轮询间隔
-//!   - `clipboard_watch_process_existing` 启动时是否立即检查剪贴板现有内容
+//!   - `clipboard_watch_process_existing` 启动时是否处理剪贴板现有内容
 
 use crate::clipboard::try_paste_result;
 use crate::state::{State, StateMachine};
@@ -33,6 +35,33 @@ pub fn detect_change(last_seen: &mut String, snapshot: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SnapshotAction {
+    /// 内容没变化。
+    Unchanged,
+    /// READY：立即送去判定。
+    Dispatch(String),
+    /// IDLE / ERROR：暂存，等就绪后再判定。
+    Hold(String),
+    /// REQUESTING / TYPING：正在等答案或输出，忽略本次复制（不排队）。
+    Ignore(String),
+}
+
+/// 纯逻辑：根据当前状态决定一次剪贴板变化怎么处理。
+///
+/// 注意：无论哪种结果，`last_seen` 都会更新。因此 REQUESTING/TYPING 期间
+/// 被忽略的内容，在答案返回、状态变回 READY 后**不会**再次触发。
+pub fn process_snapshot(last_seen: &mut String, snapshot: &str, state: State) -> SnapshotAction {
+    let Some(changed) = detect_change(last_seen, snapshot) else {
+        return SnapshotAction::Unchanged;
+    };
+    match state {
+        State::Ready => SnapshotAction::Dispatch(changed),
+        State::Idle | State::Error => SnapshotAction::Hold(changed),
+        State::Requesting | State::Typing => SnapshotAction::Ignore(changed),
+    }
+}
+
 /// 监听线程主体。
 pub fn run(
     sm: Arc<StateMachine>,
@@ -44,25 +73,24 @@ pub fn run(
 ) {
     let interval = Duration::from_millis(interval_ms.max(100));
 
+    // 启动/重连期间暂存的内容；状态恢复 READY 后再送去判定。
+    let mut held: Option<String> = None;
+
     // 启动基线：
-    // - process_existing=true：启动时检查当前剪贴板；若状态还不是 READY，
-    //   不写入 last_clip，让下面的轮询在 READY 后处理它。
+    // - process_existing=true：检查当前剪贴板；如果状态还不是 READY，先暂存。
     // - process_existing=false：直接记为已见，只监听启动后的新变化。
     match try_paste_result() {
         Ok(text) => {
+            if let Ok(mut guard) = last_clip.lock() {
+                *guard = text.clone();
+            }
             if process_existing {
                 if text.trim().is_empty() {
-                    if let Ok(mut guard) = last_clip.lock() {
-                        *guard = text;
-                    }
                     log::info!(
                         "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
                         interval.as_millis()
                     );
                 } else if sm.state() == State::Ready {
-                    if let Ok(mut guard) = last_clip.lock() {
-                        *guard = text.clone();
-                    }
                     log::info!(
                         "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符，立即检查",
                         interval.as_millis(),
@@ -70,17 +98,14 @@ pub fn run(
                     );
                     let _ = tx.send(WorkerTask::AutoCheck(text));
                 } else {
-                    // 不写入 last_clip：轮询会在状态变为 READY 后把它当作变化处理。
                     log::info!(
-                        "剪贴板监听已启动（间隔 {}ms）；启动时状态为 {}，现有剪贴板将在就绪后处理",
+                        "剪贴板监听已启动（间隔 {}ms）；启动时状态为 {}，现有剪贴板暂存，就绪后处理",
                         interval.as_millis(),
                         sm.state().name()
                     );
+                    held = Some(text);
                 }
             } else {
-                if let Ok(mut guard) = last_clip.lock() {
-                    *guard = text.clone();
-                }
                 log::info!(
                     "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符已记为已见",
                     interval.as_millis(),
@@ -92,11 +117,23 @@ pub fn run(
     }
 
     let mut read_failures: u64 = 0;
-    let mut pending_logged: Option<String> = None;
     while running.load(Ordering::Relaxed) {
         std::thread::sleep(interval);
         if !running.load(Ordering::Relaxed) {
             break;
+        }
+
+        // 状态恢复 READY：先处理启动/重连期间暂存的内容。
+        if sm.state() == State::Ready {
+            if let Some(text) = held.take() {
+                log::info!(
+                    "状态已就绪，处理暂存的剪贴板内容（{} 字符）",
+                    text.chars().count()
+                );
+                if tx.send(WorkerTask::AutoCheck(text)).is_err() {
+                    break;
+                }
+            }
         }
 
         let snapshot = match try_paste_result() {
@@ -117,44 +154,40 @@ pub fn run(
             }
         };
 
-        let is_changed = {
-            let guard = match last_clip.lock() {
+        let action = {
+            let mut guard = match last_clip.lock() {
                 Ok(g) => g,
                 Err(_) => continue,
             };
-            guard.as_str() != snapshot
+            process_snapshot(&mut guard, &snapshot, sm.state())
         };
-        if !is_changed {
-            continue;
-        }
 
-        // 非 READY 时不消费这次变化：不更新 last_clip，等状态恢复后再处理。
-        if sm.state() != State::Ready {
-            if !snapshot.trim().is_empty() && pending_logged.as_deref() != Some(snapshot.as_str()) {
+        match action {
+            SnapshotAction::Unchanged => {}
+            SnapshotAction::Dispatch(text) => {
                 log::info!(
-                    "检测到剪贴板更新（{} 字符），但当前状态为 {}；就绪后处理",
-                    snapshot.chars().count(),
+                    "检测到剪贴板更新（{} 字符），交给 Worker 判定题型",
+                    text.chars().count()
+                );
+                if tx.send(WorkerTask::AutoCheck(text)).is_err() {
+                    break;
+                }
+            }
+            SnapshotAction::Hold(text) => {
+                log::info!(
+                    "检测到剪贴板更新（{} 字符），但状态为 {}；暂存，就绪后处理",
+                    text.chars().count(),
                     sm.state().name()
                 );
-                pending_logged = Some(snapshot.clone());
+                held = Some(text);
             }
-            continue;
-        }
-        pending_logged = None;
-
-        if let Ok(mut guard) = last_clip.lock() {
-            *guard = snapshot.clone();
-        }
-        if snapshot.trim().is_empty() {
-            continue;
-        }
-
-        log::info!(
-            "检测到剪贴板更新（{} 字符），交给 Worker 判定题型",
-            snapshot.chars().count()
-        );
-        if tx.send(WorkerTask::AutoCheck(snapshot)).is_err() {
-            break;
+            SnapshotAction::Ignore(text) => {
+                log::info!(
+                    "检测到剪贴板更新（{} 字符），但当前状态为 {}（等待答案/输出）；忽略本次复制，不排队",
+                    text.chars().count(),
+                    sm.state().name()
+                );
+            }
         }
     }
     log::info!("剪贴板监听已停止");
@@ -192,9 +225,81 @@ mod tests {
     }
 
     #[test]
+    fn ready_dispatches_new_content() {
+        let mut last = String::new();
+        assert_eq!(
+            process_snapshot(&mut last, "题目", State::Ready),
+            SnapshotAction::Dispatch("题目".to_string())
+        );
+        assert_eq!(last, "题目");
+    }
+
+    #[test]
+    fn requesting_ignores_and_consumes_copy() {
+        let mut last = String::new();
+        assert_eq!(
+            process_snapshot(&mut last, "等待期间复制的题目", State::Requesting),
+            SnapshotAction::Ignore("等待期间复制的题目".to_string())
+        );
+        // 已消费：答案返回后同一个内容不会再次触发
+        assert_eq!(
+            process_snapshot(&mut last, "等待期间复制的题目", State::Ready),
+            SnapshotAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn typing_ignores_and_consumes_copy() {
+        let mut last = String::new();
+        assert_eq!(
+            process_snapshot(&mut last, "输出期间复制的题目", State::Typing),
+            SnapshotAction::Ignore("输出期间复制的题目".to_string())
+        );
+        assert_eq!(
+            process_snapshot(&mut last, "输出期间复制的题目", State::Ready),
+            SnapshotAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn idle_and_error_hold_content_until_ready() {
+        for state in [State::Idle, State::Error] {
+            let mut last = String::new();
+            assert_eq!(
+                process_snapshot(&mut last, "启动前复制的题目", state),
+                SnapshotAction::Hold("启动前复制的题目".to_string()),
+                "state={}",
+                state.name()
+            );
+            assert_eq!(last, "启动前复制的题目");
+        }
+    }
+
+    #[test]
+    fn copy_after_answer_returns_dispatches_again() {
+        let mut last = String::new();
+        // 等答案时复制：忽略
+        assert_eq!(
+            process_snapshot(&mut last, "旧题", State::Requesting),
+            SnapshotAction::Ignore("旧题".to_string())
+        );
+        // 答案返回后复制新题：正常触发
+        assert_eq!(
+            process_snapshot(&mut last, "新题", State::Ready),
+            SnapshotAction::Dispatch("新题".to_string())
+        );
+    }
+
+    #[test]
     fn repeated_snapshot_only_triggers_once() {
         let mut last = String::new();
-        assert_eq!(detect_change(&mut last, "题目"), Some("题目".to_string()));
-        assert_eq!(detect_change(&mut last, "题目"), None);
+        assert_eq!(
+            process_snapshot(&mut last, "题目", State::Ready),
+            SnapshotAction::Dispatch("题目".to_string())
+        );
+        assert_eq!(
+            process_snapshot(&mut last, "题目", State::Ready),
+            SnapshotAction::Unchanged
+        );
     }
 }
