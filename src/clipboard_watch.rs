@@ -14,7 +14,7 @@
 //!   - `clipboard_watch_interval_ms`      轮询间隔
 //!   - `clipboard_watch_process_existing` 启动时是否处理剪贴板现有内容
 
-use crate::clipboard::try_paste_result;
+use crate::clipboard::{is_marker, try_paste_result};
 use crate::state::{State, StateMachine};
 use crate::tasks::WorkerTask;
 use crossbeam_channel::Sender;
@@ -45,16 +45,22 @@ pub enum SnapshotAction {
     Hold(String),
     /// REQUESTING / TYPING：正在等答案或输出，忽略本次复制（不排队）。
     Ignore(String),
+    /// 程序自己写入的剪贴板标记：只更新「已见内容」，不送判定。
+    Marker,
 }
 
 /// 纯逻辑：根据当前状态决定一次剪贴板变化怎么处理。
 ///
 /// 注意：无论哪种结果，`last_seen` 都会更新。因此 REQUESTING/TYPING 期间
-/// 被忽略的内容，在答案返回、状态变回 READY 后**不会**再次触发。
+/// 被忽略的内容，在答案返回、状态变回 READY 后**不会**再次触发；
+/// 程序标记同样只更新基线，用户随后复制同一道题会重新触发。
 pub fn process_snapshot(last_seen: &mut String, snapshot: &str, state: State) -> SnapshotAction {
     let Some(changed) = detect_change(last_seen, snapshot) else {
         return SnapshotAction::Unchanged;
     };
+    if is_marker(&changed) {
+        return SnapshotAction::Marker;
+    }
     match state {
         State::Ready => SnapshotAction::Dispatch(changed),
         State::Idle | State::Error => SnapshotAction::Hold(changed),
@@ -84,7 +90,12 @@ pub fn run(
             if let Ok(mut guard) = last_clip.lock() {
                 *guard = text.clone();
             }
-            if process_existing {
+            if is_marker(&text) {
+                log::info!(
+                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为程序标记，忽略",
+                    interval.as_millis()
+                );
+            } else if process_existing {
                 if text.trim().is_empty() {
                     log::info!(
                         "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
@@ -126,12 +137,16 @@ pub fn run(
         // 状态恢复 READY：先处理启动/重连期间暂存的内容。
         if sm.state() == State::Ready {
             if let Some(text) = held.take() {
-                log::info!(
-                    "状态已就绪，处理暂存的剪贴板内容（{} 字符）",
-                    text.chars().count()
-                );
-                if tx.send(WorkerTask::AutoCheck(text)).is_err() {
-                    break;
+                if is_marker(&text) {
+                    log::debug!("暂存内容为程序标记，丢弃");
+                } else {
+                    log::info!(
+                        "状态已就绪，处理暂存的剪贴板内容（{} 字符）",
+                        text.chars().count()
+                    );
+                    if tx.send(WorkerTask::AutoCheck(text)).is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -187,6 +202,9 @@ pub fn run(
                     text.chars().count(),
                     sm.state().name()
                 );
+            }
+            SnapshotAction::Marker => {
+                log::debug!("剪贴板为程序写入的标记，已更新基线");
             }
         }
     }
@@ -300,6 +318,45 @@ mod tests {
         assert_eq!(
             process_snapshot(&mut last, "题目", State::Ready),
             SnapshotAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn program_marker_is_ignored_in_every_state() {
+        for state in [
+            State::Ready,
+            State::Requesting,
+            State::Typing,
+            State::Idle,
+            State::Error,
+        ] {
+            let mut last = "旧题".to_string();
+            let marker = crate::clipboard::marker_text();
+            assert_eq!(
+                process_snapshot(&mut last, &marker, state),
+                SnapshotAction::Marker,
+                "state={}",
+                state.name()
+            );
+            assert_eq!(last, marker, "标记必须更新为已见内容");
+        }
+    }
+
+    #[test]
+    fn same_question_after_marker_dispatches_again() {
+        // 「复制同一道题再抽卡」：标记写入后，同内容也算新变化。
+        let mut last = String::new();
+        assert_eq!(
+            process_snapshot(&mut last, "同一道题", State::Ready),
+            SnapshotAction::Dispatch("同一道题".to_string())
+        );
+        assert_eq!(
+            process_snapshot(&mut last, &crate::clipboard::marker_text(), State::Ready),
+            SnapshotAction::Marker
+        );
+        assert_eq!(
+            process_snapshot(&mut last, "同一道题", State::Ready),
+            SnapshotAction::Dispatch("同一道题".to_string())
         );
     }
 }

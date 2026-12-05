@@ -115,7 +115,9 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
             log::info!("[OK] {message}");
             // 检测成功后不能退出：强制重置会把状态打回 IDLE，
             // 而 IDLE -> READY 只能由这里驱动。
-            shared.sm.transition(State::Ready);
+            if shared.sm.transition(State::Ready) {
+                shared.write_clipboard_marker("健康检查完成");
+            }
         } else {
             log::error!("[FAIL] {message}");
             shared.sm.transition(State::Error);

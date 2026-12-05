@@ -41,7 +41,11 @@ fn start_worker() -> Fixture {
     assert!(sm.transition(State::Ready));
 
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
-    let config = Config::default();
+    let config = Config {
+        // 测试不碰真实剪贴板：标记写入只在监听开启时发生。
+        clipboard_watch_enabled: false,
+        ..Config::default()
+    };
     let ai = Arc::new(AIClient::with_http(config.clone(), Arc::new(PanicHttp), 0));
     let shared = Arc::new(Shared::new(
         config,
@@ -103,6 +107,33 @@ fn hotkey_outside_typing_is_ignored() {
     assert_eq!(sm.state(), State::Requesting);
     assert!(shared.cached_answer().is_empty());
     assert!(tray_rx.try_recv().is_err(), "不应有新的托盘命令");
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn marker_is_never_sent_to_the_model() {
+    let (shared, sm, tx, tray_rx, handle) = start_worker();
+
+    tx.send(WorkerTask::Request(Some(
+        "[[fuckRank-marker]] 123456".to_string(),
+    )))
+    .unwrap();
+
+    // 必须完整经历一次 REQUESTING → READY，证明走了请求入口且被拦截。
+    let mut saw_requesting = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tray_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(TrayCmd::SetState(State::Requesting)) => saw_requesting = true,
+            Ok(TrayCmd::SetState(State::Ready)) if saw_requesting => break,
+            _ => {}
+        }
+    }
+    assert!(saw_requesting, "应进入 REQUESTING");
+    assert_eq!(sm.state(), State::Ready);
+    assert!(shared.cached_answer().is_empty());
 
     tx.send(WorkerTask::Quit).unwrap();
     handle.join().unwrap();

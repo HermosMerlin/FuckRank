@@ -96,6 +96,25 @@ impl Shared {
         self.lock_ws().answer.clone()
     }
 
+    /// 往剪贴板写入程序标记，并同步监听线程的「已见内容」。
+    ///
+    /// 标记的作用：把「上一次复制的内容」从比较基线里挤掉，这样用户随后
+    /// 复制同一道题也会被识别为变化（重新抽卡），启动前复制的内容也不会
+    /// 被当作新复制动作。
+    pub fn write_clipboard_marker(&self, moment: &str) {
+        // 标记只服务于剪贴板监听；监听关闭时不要动用户的剪贴板。
+        if !self.config.clipboard_watch_enabled {
+            return;
+        }
+        match crate::clipboard::write_marker(&self.last_clip) {
+            Ok(text) => log::info!(
+                "已写入剪贴板标记（{moment}，{} 字符）",
+                text.chars().count()
+            ),
+            Err(e) => log::warn!("写入剪贴板标记失败（{moment}）: {e}"),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 业务动作
     // -----------------------------------------------------------------------
@@ -200,6 +219,16 @@ impl Shared {
                 t
             }
         };
+
+        if crate::clipboard::is_marker(&text) {
+            // 标记是程序自己写的，不是题目：不要把它送给模型。
+            log::warn!("剪贴板内容是程序标记，不发起请求；请先复制题目");
+            if self.epoch_unchanged(epoch) {
+                self.sm.transition(State::Ready);
+                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+            }
+            return;
+        }
 
         if text.trim().is_empty() {
             self.fail_request(epoch, "剪贴板为空或无有效内容");
@@ -307,6 +336,7 @@ impl Shared {
                     this.sm.transition(State::Ready);
                     let _ = this.tray.send(TrayCmd::SetState(State::Ready));
                     log::info!("输出完成，系统就绪");
+                    this.write_clipboard_marker("答案输出完成");
                 }
             }
         });
@@ -340,6 +370,7 @@ impl Shared {
         let _ = self.tray.send(TrayCmd::SetAnswer(None));
         let _ = self.tray.send(TrayCmd::SetState(State::Idle));
         log::info!("输出已终止，回到空闲");
+        self.write_clipboard_marker("终止输出");
     }
 
     pub fn start_manual(&self) {
@@ -402,6 +433,7 @@ impl Shared {
         self.sm.transition(State::Ready);
         let _ = self.tray.send(TrayCmd::SetState(State::Ready));
         log::info!("手动输出完成");
+        self.write_clipboard_marker("手动输出完成");
     }
 
     pub fn force_reset(&self) {
@@ -417,6 +449,7 @@ impl Shared {
         let _ = self.tray.send(TrayCmd::SetAnswer(None));
         self.sm.force_reset();
         let _ = self.tray.send(TrayCmd::SetState(State::Idle));
+        self.write_clipboard_marker("强制重置为空闲");
     }
 
     /// 退出：停止所有后台循环，并让主线程的消息循环退出。
