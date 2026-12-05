@@ -39,6 +39,7 @@ impl State {
                 | (State::Typing, State::Ready)
                 | (State::Typing, State::Idle)
                 | (State::Error, State::Idle)
+                | (State::Error, State::Ready)
         )
     }
 }
@@ -137,6 +138,16 @@ mod tests {
         let sm = StateMachine::new();
         sm.transition(State::Error);
         assert!(sm.transition(State::Idle));
+    }
+
+    #[test]
+    fn error_to_ready_after_health_recovers() {
+        // 请求失败进入 ERROR 后，健康检测成功应能直接恢复 READY，
+        // 否则状态机会永远停在红色。
+        let sm = StateMachine::new();
+        sm.transition(State::Error);
+        assert!(sm.transition(State::Ready));
+        assert_eq!(sm.state(), State::Ready);
     }
 
     #[test]

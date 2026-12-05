@@ -125,7 +125,7 @@ cargo clippy --all-targets
 - 主线程：`WH_KEYBOARD_LL` 钩子 + Windows 消息循环。
 - 托盘线程：图标与菜单消息泵。
 - Worker 线程：channel 收任务；HTTP 请求和自动输出各自起临时线程。
-- 健康检测线程：IDLE / ERROR 时请求 `/models`，成功后持续负责 IDLE → READY。
+- 健康检测线程：IDLE / ERROR 时请求 `/models`，成功后把状态拉回 READY。
 - 剪贴板监听线程：轮询、分类、投递任务。
 - `AtomicU64` epoch 用于强制重置时作废在途请求和输出。
 - 换行通过 `VK_RETURN` 发送；`KEYEVENTF_UNICODE` 的 `\n` 在多数编辑器里不会换行。
