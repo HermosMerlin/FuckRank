@@ -7,7 +7,6 @@
 //! 新增（剪贴板监听功能）：
 //!   - `clipboard_watch_enabled`
 //!   - `clipboard_watch_interval_ms`
-//!   - `clipboard_watch_process_existing`
 
 use serde_json::{json, Value};
 use std::fs;
@@ -34,8 +33,6 @@ pub struct Config {
     pub clipboard_watch_enabled: bool,
     /// 新增：剪贴板监听轮询间隔（毫秒）。
     pub clipboard_watch_interval_ms: u64,
-    /// 新增：启动时是否立即检查剪贴板现有内容。
-    pub clipboard_watch_process_existing: bool,
 }
 
 impl Default for Config {
@@ -57,7 +54,6 @@ impl Default for Config {
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
-            clipboard_watch_process_existing: true,
         }
     }
 }
@@ -82,7 +78,6 @@ impl Config {
             "typing_mode": "manual",
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
-            "clipboard_watch_process_existing": true,
         })
     }
 
@@ -122,7 +117,7 @@ impl Config {
 
         // 向后兼容：
         // - 补齐新增字段（answer_language / 剪贴板监听）；
-        // - 移除已废弃的 system_prompt 字段。
+        // - 移除已废弃字段（system_prompt / clipboard_watch_process_existing）。
         if let Value::Object(map) = &mut data {
             let template = Self::default_value();
             let mut changed = false;
@@ -130,7 +125,6 @@ impl Config {
                 "answer_language",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
-                "clipboard_watch_process_existing",
             ] {
                 if !map.contains_key(key) {
                     if let Some(value) = template.get(key) {
@@ -139,8 +133,10 @@ impl Config {
                     }
                 }
             }
-            if map.remove("system_prompt").is_some() {
-                changed = true;
+            for key in ["system_prompt", "clipboard_watch_process_existing"] {
+                if map.remove(key).is_some() {
+                    changed = true;
+                }
             }
             if changed {
                 match serde_json::to_string_pretty(&data) {
@@ -185,11 +181,6 @@ impl Config {
                 v,
                 "clipboard_watch_interval_ms",
                 d.clipboard_watch_interval_ms,
-            ),
-            clipboard_watch_process_existing: get_bool(
-                v,
-                "clipboard_watch_process_existing",
-                d.clipboard_watch_process_existing,
             ),
         }
     }
@@ -244,7 +235,6 @@ mod tests {
         assert_eq!(cfg.answer_language, "C++");
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
-        assert!(cfg.clipboard_watch_process_existing);
     }
 
     #[test]
@@ -263,8 +253,7 @@ mod tests {
                 "typing_jitter": false,
                 "typing_jitter_range_ms": 10,
                 "clipboard_watch_enabled": true,
-                "clipboard_watch_interval_ms": 800,
-                "clipboard_watch_process_existing": false
+                "clipboard_watch_interval_ms": 800
             }"#,
         );
         let cfg = Config::load(&path);
@@ -276,7 +265,6 @@ mod tests {
         assert_eq!(cfg.typing_delay_ms, 50);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 800);
-        assert!(!cfg.clipboard_watch_process_existing);
     }
 
     #[test]
@@ -316,7 +304,6 @@ mod tests {
             "answer_language",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
-            "clipboard_watch_process_existing",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -344,7 +331,7 @@ mod tests {
         let path = dir.path().join("config.json");
         write(
             &path,
-            r#"{"api_key": "sk-keep", "typing_mode": "auto", "system_prompt": "old prompt"}"#,
+            r#"{"api_key": "sk-keep", "typing_mode": "auto", "system_prompt": "old prompt", "clipboard_watch_process_existing": true}"#,
         );
         let cfg = Config::load(&path);
 
@@ -356,12 +343,14 @@ mod tests {
         assert_eq!(data["answer_language"], "C++");
         assert_eq!(cfg.answer_language, "C++");
         assert!(data.get("system_prompt").is_none(), "废弃字段应被移除");
+        assert!(
+            data.get("clipboard_watch_process_existing").is_none(),
+            "启动时处理现有内容已废弃，旧字段应被移除"
+        );
         assert_eq!(data["clipboard_watch_enabled"], true);
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
-        assert_eq!(data["clipboard_watch_process_existing"], true);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
-        assert!(cfg.clipboard_watch_process_existing);
 
         // 再次读取不应改动文件（幂等）
         let before = fs::read_to_string(&path).unwrap();

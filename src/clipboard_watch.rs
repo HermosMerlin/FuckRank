@@ -1,9 +1,10 @@
 //! 新增功能：按固定间隔监听剪贴板。
 //!
 //! 流程：
-//!   1. 每隔 `clipboard_watch_interval_ms` 读取一次剪贴板；
-//!   2. 与上次内容比较，只有发生变化才继续；
-//!   3. 按当前状态决定怎么处理这次变化：
+//!   1. 启动时先把现有剪贴板内容记为基线，**不处理**（只认启动后的新复制）；
+//!   2. 每隔 `clipboard_watch_interval_ms` 读取一次剪贴板；
+//!   3. 与上次内容比较，只有发生变化才继续；
+//!   4. 按当前状态决定怎么处理这次变化：
 //!      - READY：立即交给 Worker 判定题型并生成答案；
 //!      - REQUESTING / TYPING：正在等答案或正在输出，**忽略本次复制、不排队**，
 //!        避免答案返回/输出完成前被新请求覆盖；
@@ -12,7 +13,6 @@
 //! 配置：
 //!   - `clipboard_watch_enabled`          总开关
 //!   - `clipboard_watch_interval_ms`      轮询间隔
-//!   - `clipboard_watch_process_existing` 启动时是否处理剪贴板现有内容
 
 use crate::clipboard::{is_marker, try_paste_result};
 use crate::state::{State, StateMachine};
@@ -68,6 +68,31 @@ pub fn process_snapshot(last_seen: &mut String, snapshot: &str, state: State) ->
     }
 }
 
+/// 启动时对现有剪贴板内容的处理方式。
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupAction {
+    /// 剪贴板为空。
+    Empty,
+    /// 已经是程序写入的标记。
+    Marker,
+    /// 普通内容：只记为已见，**不处理**。
+    Seen(String),
+}
+
+/// 纯逻辑：启动时的剪贴板内容只作为比较基线，绝不触发请求。
+///
+/// 启动前复制的内容由「健康检查完成」时写入的标记隔离；监听只处理启动
+/// 之后真正发生变化的复制动作。
+pub fn startup_action(text: &str) -> StartupAction {
+    if is_marker(text) {
+        StartupAction::Marker
+    } else if text.trim().is_empty() {
+        StartupAction::Empty
+    } else {
+        StartupAction::Seen(text.to_string())
+    }
+}
+
 /// 监听线程主体。
 pub fn run(
     sm: Arc<StateMachine>,
@@ -75,53 +100,33 @@ pub fn run(
     interval_ms: u64,
     running: Arc<AtomicBool>,
     last_clip: Arc<Mutex<String>>,
-    process_existing: bool,
 ) {
     let interval = Duration::from_millis(interval_ms.max(100));
 
-    // 启动/重连期间暂存的内容；状态恢复 READY 后再送去判定。
+    // 启动后、状态就绪前复制的内容；状态恢复 READY 后再送去判定。
     let mut held: Option<String> = None;
 
-    // 启动基线：
-    // - process_existing=true：检查当前剪贴板；如果状态还不是 READY，先暂存。
-    // - process_existing=false：直接记为已见，只监听启动后的新变化。
+    // 启动基线：只记录现有内容，不处理。启动前复制的内容由健康检查完成
+    // 时写入的标记隔离，之后再次复制同一段内容也会被识别为新变化。
     match try_paste_result() {
         Ok(text) => {
             if let Ok(mut guard) = last_clip.lock() {
                 *guard = text.clone();
             }
-            if is_marker(&text) {
-                log::info!(
+            match startup_action(&text) {
+                StartupAction::Marker => log::info!(
                     "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为程序标记，忽略",
                     interval.as_millis()
-                );
-            } else if process_existing {
-                if text.trim().is_empty() {
-                    log::info!(
-                        "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
-                        interval.as_millis()
-                    );
-                } else if sm.state() == State::Ready {
-                    log::info!(
-                        "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符，立即检查",
-                        interval.as_millis(),
-                        text.chars().count()
-                    );
-                    let _ = tx.send(WorkerTask::AutoCheck(text));
-                } else {
-                    log::info!(
-                        "剪贴板监听已启动（间隔 {}ms）；启动时状态为 {}，现有剪贴板暂存，就绪后处理",
-                        interval.as_millis(),
-                        sm.state().name()
-                    );
-                    held = Some(text);
-                }
-            } else {
-                log::info!(
-                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符已记为已见",
+                ),
+                StartupAction::Empty => log::info!(
+                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
+                    interval.as_millis()
+                ),
+                StartupAction::Seen(text) => log::info!(
+                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符已记为已见，不处理启动前内容",
                     interval.as_millis(),
                     text.chars().count()
-                );
+                ),
             }
         }
         Err(e) => log::warn!("启动时读取剪贴板失败: {e}"),
@@ -134,7 +139,7 @@ pub fn run(
             break;
         }
 
-        // 状态恢复 READY：先处理启动/重连期间暂存的内容。
+        // 状态恢复 READY：处理启动后、就绪前暂存的内容。
         if sm.state() == State::Ready {
             if let Some(text) = held.take() {
                 if is_marker(&text) {
@@ -319,6 +324,20 @@ mod tests {
             process_snapshot(&mut last, "题目", State::Ready),
             SnapshotAction::Unchanged
         );
+    }
+
+    #[test]
+    fn startup_content_is_seen_but_never_processed() {
+        // 回归：启动时剪贴板里的旧题目只作为基线，不能被送去判定。
+        match startup_action("启动前复制的旧题目") {
+            StartupAction::Seen(text) => assert_eq!(text, "启动前复制的旧题目"),
+            other => panic!("启动前内容只能是 Seen，实际 {other:?}"),
+        }
+        assert_eq!(
+            startup_action(&crate::clipboard::marker_text()),
+            StartupAction::Marker
+        );
+        assert_eq!(startup_action("  \n"), StartupAction::Empty);
     }
 
     #[test]

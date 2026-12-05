@@ -61,7 +61,6 @@ cargo build --release
 | `editor_auto_brace` | `true` | 输入 `{` 后删除编辑器自动补全的 `}` |
 | `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
 | `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
-| `clipboard_watch_process_existing` | `true` | 启动时是否检查剪贴板现有内容 |
 
 ## 使用
 
@@ -90,7 +89,7 @@ start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
 
 ## 剪贴板监听
 
-`clipboard_watch_enabled=true` 时，程序每隔 `clipboard_watch_interval_ms` 读取一次剪贴板：
+`clipboard_watch_enabled=true` 时，程序先把启动时的剪贴板内容记为基线、不处理，之后每隔 `clipboard_watch_interval_ms` 读取一次剪贴板：
 
 1. 内容与上次相同则跳过；
 2. 交给模型判定题型（`[[YES:CODE]]` / `[[YES:SINGLE]]` / `[[YES:BOOL]]` / `[[YES:MULTI]]` / `[[NO]]`）；
@@ -98,15 +97,15 @@ start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
 
 触发规则：
 
+- 只处理**启动之后**新复制的题目；启动前就在剪贴板里的内容不会触发。
 - 只在 READY 时处理新内容；检测到变化立刻进入 REQUESTING。
 - REQUESTING / TYPING 期间复制的内容会被忽略并消费，不会排队。
 - IDLE / ERROR 期间复制的内容会暂存，等回到 READY 后处理。
-- `clipboard_watch_process_existing=true` 时，启动后会额外检查一次剪贴板现有内容。
 
 **剪贴板标记**：监听开启时，程序会在「健康检查完成」「答案输出完成」「强制回到 IDLE」三个时刻往剪贴板写入 `[[fuckRank-marker]] <时间戳>`。监听线程会把标记当作已见内容跳过，因此：
 
 - 重新复制同一道题也能再次触发，适合对答案不满意时重新生成；
-- 把 `clipboard_watch_process_existing` 设为 `false`，就只响应启动后新复制的题目。
+- 启动前复制的旧题目在健康检查完成后被标记隔离，不会在启动时被处理。
 
 标记会覆盖剪贴板内容；关闭监听时不会写入标记。
 

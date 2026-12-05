@@ -65,7 +65,6 @@ fn config() -> Config {
         typing_mode: "manual".to_string(),
         clipboard_watch_enabled: true,
         clipboard_watch_interval_ms: 100,
-        clipboard_watch_process_existing: true,
     }
 }
 

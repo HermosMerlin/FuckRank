@@ -75,15 +75,8 @@ pub fn run() -> Result<(), String> {
         let running = running.clone();
         let last_clip = last_clip.clone();
         let interval = config.clipboard_watch_interval_ms;
-        let process_existing = config.clipboard_watch_process_existing;
-        log::info!(
-            "剪贴板监听配置: 间隔 {}ms，启动时处理现有内容={}",
-            interval,
-            process_existing
-        );
-        std::thread::spawn(move || {
-            clipboard_watch::run(sm, tx, interval, running, last_clip, process_existing)
-        });
+        log::info!("剪贴板监听配置: 间隔 {}ms", interval);
+        std::thread::spawn(move || clipboard_watch::run(sm, tx, interval, running, last_clip));
     } else {
         log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
     }
@@ -115,6 +108,7 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
             log::info!("[OK] {message}");
             // 检测成功后不能退出：强制重置会把状态打回 IDLE，
             // 而 IDLE -> READY 只能由这里驱动。
+            // 进入 READY 后写标记，把启动前复制的内容从比较基线里隔离掉。
             if shared.sm.transition(State::Ready) {
                 shared.write_clipboard_marker("健康检查完成");
             }

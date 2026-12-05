@@ -469,7 +469,6 @@ mod tests {
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: false,
             clipboard_watch_interval_ms: 1500,
-            clipboard_watch_process_existing: true,
         }
     }
 
