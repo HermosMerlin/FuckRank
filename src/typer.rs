@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_END,
+    VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
@@ -74,15 +75,40 @@ fn press_vk(vk: VIRTUAL_KEY, extended: bool) {
     send_inputs(&[down, up]);
 }
 
+/// 单个字符应该用哪种按键方式输出。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyStroke {
+    Unicode(char),
+    Enter,
+}
+
+/// 换行必须走真实的 Enter 键。
+///
+/// `KEYEVENTF_UNICODE` 发送 `'\n'`（0x0A）时，绝大多数编辑器不把它当回车，
+/// 只会忽略，导致整段代码挤在同一行；只有 `VK_RETURN` 才会真正换行，
+/// 并触发编辑器的自动缩进。
+fn keystroke_for(ch: char) -> KeyStroke {
+    match ch {
+        '\n' | '\r' => KeyStroke::Enter,
+        other => KeyStroke::Unicode(other),
+    }
+}
+
+/// 统一换行符，避免 `"\r\n"` 被输出成两次回车。
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// optimized 模式下去掉每行前导空格，让编辑器自动缩进接管。
 pub fn prepare_output_text(config: &Config, text: &str) -> String {
+    let text = normalize_newlines(text);
     if config.output_mode == "optimized" {
         text.lines()
             .map(str::trim_start)
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        text.to_string()
+        text
     }
 }
 
@@ -97,7 +123,10 @@ impl Typer {
 
     /// 输出单个字符，不含延迟和布局切换。
     pub fn type_char(&self, ch: char) {
-        send_unicode(ch);
+        match keystroke_for(ch) {
+            KeyStroke::Enter => press_vk(VK_RETURN, false),
+            KeyStroke::Unicode(ch) => send_unicode(ch),
+        }
         // editor_auto_brace：输出 { 后删除编辑器自动补全的 }
         if ch == '{' && self.config.editor_auto_brace {
             press_vk(VK_END, true);
@@ -241,5 +270,35 @@ mod tests {
     #[test]
     fn empty_text_is_prepared_to_empty() {
         assert_eq!(prepare_output_text(&config("optimized"), ""), "");
+    }
+
+    #[test]
+    fn newline_chars_are_typed_as_enter() {
+        // 回归：'\n' 用 KEYEVENTF_UNICODE 发出去编辑器不会换行。
+        assert_eq!(keystroke_for('\n'), KeyStroke::Enter);
+        assert_eq!(keystroke_for('\r'), KeyStroke::Enter);
+        assert_eq!(keystroke_for('a'), KeyStroke::Unicode('a'));
+        assert_eq!(keystroke_for('{'), KeyStroke::Unicode('{'));
+    }
+
+    #[test]
+    fn crlf_becomes_single_newline() {
+        assert_eq!(normalize_newlines("a\r\nb\rc\n"), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn raw_keeps_line_breaks_and_normalizes_crlf() {
+        assert_eq!(
+            prepare_output_text(&config("raw"), "a\r\n  b\rc"),
+            "a\n  b\nc"
+        );
+    }
+
+    #[test]
+    fn optimized_keeps_line_breaks() {
+        assert_eq!(
+            prepare_output_text(&config("optimized"), "  a\n  b\n  c"),
+            "a\nb\nc"
+        );
     }
 }
