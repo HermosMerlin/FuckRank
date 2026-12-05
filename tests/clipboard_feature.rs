@@ -62,6 +62,7 @@ fn config() -> Config {
         output_mode: "optimized".to_string(),
         editor_auto_brace: false,
         system_prompt: "test".to_string(),
+        answer_language: "C++".to_string(),
         typing_mode: "manual".to_string(),
         clipboard_watch_enabled: true,
         clipboard_watch_interval_ms: 100,

@@ -324,15 +324,32 @@ impl AIClient {
     }
 }
 
-/// 组装 system 内容：用户 prompt → （optimized 时）K&R 要求 → 题型协议（最后一条指令）。
+/// 组装 system 内容：用户 prompt → （optimized 时）K&R 要求 →
+/// 输出语言指令 → 题型协议（最后一条指令）。
 pub fn build_system_content(config: &Config) -> String {
-    let mut system_content = config.system_prompt.clone();
+    let language = {
+        let trimmed = config.answer_language.trim();
+        if trimmed.is_empty() {
+            "C++"
+        } else {
+            trimmed
+        }
+    };
+
+    // system_prompt 可以用 {answer_language} 占位符引用配置字段。
+    let mut system_content = config.system_prompt.replace("{answer_language}", language);
+
     if config.output_mode == "optimized" {
         system_content.push_str(
             "\n\n格式要求：使用K&R风格大括号（左大括号不换行，紧跟在控制语句同一行末尾），\
 输出代码时不要包含任何前导空格或缩进，所有代码顶格输出，让编辑器自动处理缩进。",
         );
     }
+
+    // 即使旧配置的 system_prompt 写死了 C 语言，也以这里为准。
+    system_content.push_str(&format!(
+        "\n\n重要：无论上面的 system_prompt 如何描述，所有编程题都必须使用 {language} 语言输出代码；如有冲突，以此处为准。"
+    ));
     system_content.push_str(ANSWER_PROTOCOL);
     system_content
 }
@@ -448,6 +465,7 @@ mod tests {
             output_mode: "optimized".to_string(),
             editor_auto_brace: false,
             system_prompt: "test".to_string(),
+            answer_language: "C++".to_string(),
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: false,
             clipboard_watch_interval_ms: 1500,
@@ -542,8 +560,44 @@ mod tests {
         assert!(system.contains("[[UNSUPPORTED]]"));
         assert!(system.contains("多选题"));
         let kr = system.find("K&R").unwrap();
+        let language = system.find("所有编程题都必须使用").unwrap();
         let protocol = system.find("先判断题目类型").unwrap();
-        assert!(protocol > kr, "协议必须是最后一条指令");
+        assert!(language > kr, "语言指令应在 K&R 之后");
+        assert!(protocol > language, "协议必须是最后一条指令");
+        assert!(system.contains("C++"));
+    }
+
+    #[test]
+    fn language_placeholder_is_substituted() {
+        let mut cfg = config();
+        cfg.answer_language = "Python".to_string();
+        cfg.system_prompt = "你是{answer_language}专家".to_string();
+        let system = build_system_content(&cfg);
+        assert!(system.contains("你是Python专家"));
+        assert!(!system.contains("{answer_language}"));
+        assert!(system.contains("必须使用 Python 语言"));
+    }
+
+    #[test]
+    fn empty_language_falls_back_to_cpp() {
+        let mut cfg = config();
+        cfg.answer_language = "".to_string();
+        let system = build_system_content(&cfg);
+        assert!(system.contains("C++"));
+    }
+
+    #[test]
+    fn ask_sends_answer_language() {
+        let http = FakeHttp::new(vec![ok_json(&chat_body("print('hi')"))]);
+        let mut cfg = config();
+        cfg.answer_language = "Python".to_string();
+        let client = AIClient::with_http(cfg, http.clone(), 0);
+        let _ = client.ask("写一个程序");
+        let calls = http.calls.lock().unwrap();
+        let sent: Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Python"));
+        assert!(!system.contains("{answer_language}"));
     }
 
     #[test]

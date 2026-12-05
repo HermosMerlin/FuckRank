@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "你是一位C语言编程专家。用户会粘贴一道C语言题目，\
-请直接给出完整、可编译的C语言代码作为答案。\
+pub const DEFAULT_SYSTEM_PROMPT: &str =
+    "你是一位{answer_language}编程专家。用户会粘贴一道编程题目，\
+请直接给出完整、可编译的{answer_language}代码作为答案。\
 注意：代码中不要包含任何注释，不要包含解释说明，只输出纯代码。";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +33,8 @@ pub struct Config {
     pub output_mode: String,
     pub editor_auto_brace: bool,
     pub system_prompt: String,
+    /// 输出代码使用的语言，例如 "C"、"C++"、"Python"。
+    pub answer_language: String,
     pub typing_mode: String,
     /// 新增：是否启用剪贴板定时监听。
     pub clipboard_watch_enabled: bool,
@@ -57,6 +60,7 @@ impl Default for Config {
             output_mode: "optimized".to_string(),
             editor_auto_brace: true,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            answer_language: "C++".to_string(),
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
@@ -81,6 +85,7 @@ impl Config {
             "long_pause_max_ms": 12000,
             "output_mode": "optimized",
             "editor_auto_brace": true,
+            "answer_language": "C++",
             "typing_mode": "manual",
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
@@ -128,6 +133,7 @@ impl Config {
             let template = Self::default_value();
             let mut changed = false;
             for key in [
+                "answer_language",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
                 "clipboard_watch_process_existing",
@@ -172,6 +178,7 @@ impl Config {
             output_mode: get_str(v, "output_mode", &d.output_mode),
             editor_auto_brace: get_bool(v, "editor_auto_brace", d.editor_auto_brace),
             system_prompt: get_str(v, "system_prompt", &d.system_prompt),
+            answer_language: get_str(v, "answer_language", &d.answer_language),
             typing_mode: get_str(v, "typing_mode", &d.typing_mode),
             clipboard_watch_enabled: get_bool(
                 v,
@@ -238,7 +245,8 @@ mod tests {
         assert_eq!(cfg.typing_delay_ms, 300);
         assert!(cfg.typing_jitter);
         assert_eq!(cfg.typing_jitter_range_ms, 100);
-        assert!(cfg.system_prompt.contains("C语言"));
+        assert!(cfg.system_prompt.contains("{answer_language}"));
+        assert_eq!(cfg.answer_language, "C++");
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
         assert!(cfg.clipboard_watch_process_existing);
@@ -254,6 +262,7 @@ mod tests {
                 "api_key": "sk-test",
                 "base_url": "http://localhost:11434/v1",
                 "model": "llama3",
+                "answer_language": "Python",
                 "typing_mode": "auto",
                 "typing_delay_ms": 50,
                 "typing_jitter": false,
@@ -267,6 +276,7 @@ mod tests {
         assert_eq!(cfg.api_key, "sk-test");
         assert_eq!(cfg.base_url, "http://localhost:11434/v1");
         assert_eq!(cfg.typing_mode, "auto");
+        assert_eq!(cfg.answer_language, "Python");
         assert!(!cfg.typing_jitter);
         assert_eq!(cfg.typing_delay_ms, 50);
         assert!(cfg.clipboard_watch_enabled);
@@ -309,6 +319,7 @@ mod tests {
             "output_mode",
             "editor_auto_brace",
             "system_prompt",
+            "answer_language",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
             "clipboard_watch_process_existing",
@@ -334,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_config_gets_new_clipboard_keys() {
+    fn existing_config_gets_new_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         write(&path, r#"{"api_key": "sk-keep", "typing_mode": "auto"}"#);
@@ -345,6 +356,8 @@ mod tests {
         assert_eq!(cfg.typing_mode, "auto");
         // 新字段补进文件，并生效
         let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(data["answer_language"], "C++");
+        assert_eq!(cfg.answer_language, "C++");
         assert_eq!(data["clipboard_watch_enabled"], true);
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
         assert_eq!(data["clipboard_watch_process_existing"], true);
