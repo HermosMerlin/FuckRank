@@ -3,12 +3,12 @@
 //!
 //! 用假 HTTP 层替代真实模型，因此测试不联网、不触碰真实键鼠。
 
-use c_helper_rust::ai::{AIClient, HttpClient, HttpError, HttpResponse};
-use c_helper_rust::config::Config;
-use c_helper_rust::state::{State, StateMachine};
-use c_helper_rust::tasks::{TrayCmd, WorkerTask};
-use c_helper_rust::worker::{self, Shared};
 use crossbeam_channel::unbounded;
+use fuckrank::ai::{AIClient, HttpClient, HttpError, HttpResponse};
+use fuckrank::config::Config;
+use fuckrank::state::{State, StateMachine};
+use fuckrank::tasks::{TrayCmd, WorkerTask};
+use fuckrank::worker::{self, Shared};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,7 +121,7 @@ fn auto_check_question_generates_answer() {
     assert_eq!(sm.state(), State::Ready);
     assert_eq!(
         shared.answer().expect("应缓存带类型答案").kind,
-        c_helper_rust::answer::AnswerKind::Code
+        fuckrank::answer::AnswerKind::Code
     );
 
     let mut states = Vec::new();

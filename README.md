@@ -1,11 +1,11 @@
-# C Helper — Rust 重写版
+# fuckRank — Rust 重写版
 
 分支：`feat/rust-rewrite`
 
 这个分支是**替换式重写**：仓库根目录就是 Rust 工程，Python 实现只保留在 `main` 分支。
 切到 `feat/rust-rewrite` 时看到的是纯 Rust 代码，不会再和 Python 目录并存。
 
-- `main`：原 Python 版本（`src/c_helper/`、`pyproject.toml`、Python 版 `run.bat`）
+- `main`：原 Python 版本（仅保留在 `main`）
 - `feat/rust-rewrite`：Rust 工程（`Cargo.toml`、`src/*.rs`、Rust 版 `run.bat`）
 - 根目录 `config.json` 两个分支共用（已 gitignore）
 
@@ -87,7 +87,7 @@
 cargo build --release
 ```
 
-产物：`target\release\c_helper.exe`（单文件，无运行时依赖）。
+产物：`target\release\fuckRank.exe`（单文件，无运行时依赖）。
 
 如果 `cargo` 不在 PATH，但本机已有 toolchain，可使用：
 

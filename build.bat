@@ -16,11 +16,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [INFO] Building C Helper (Rust release)...
+echo [INFO] Building fuckRank (Rust release)...
 cargo build --release
 if errorlevel 1 (
     echo [ERROR] Build failed.
     exit /b 1
 )
-echo [OK] target\release\c_helper.exe
+echo [OK] target\release\fuckRank.exe
 endlocal

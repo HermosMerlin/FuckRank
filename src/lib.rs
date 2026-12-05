@@ -1,4 +1,4 @@
-//! C Helper — Rust 重写版。
+//! fuckRank — Rust 重写版。
 //!
 //! 模块划分对照原 Python 版本：
 //!   - [`config`]  ← core.py `Config`

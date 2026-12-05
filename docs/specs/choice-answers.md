@@ -91,7 +91,7 @@ Related: [CONTEXT.md](../../CONTEXT.md), [ADR 0001](../adr/0001-tray-answer-dot-
 
 ### 3.4 Tooltip 与菜单
 
-- Tooltip 固定为 `C Helper — Ctrl+Alt+G`，不随状态变化，不包含答案、题型、选项或错误文本。
+- Tooltip 固定为 `fuckRank — Ctrl+Alt+G`，不随状态变化，不包含答案、题型、选项或错误文本。
 - 托盘菜单保持现状：`强制重置为空闲`、`退出`。
 - 不增加“复制答案”菜单项。
 
@@ -263,7 +263,7 @@ handle_hotkey:
 - [ ] READY + 代码答案：🟢 状态点，无答案行。
 - [ ] REQUESTING / TYPING / ERROR / IDLE：原状态点，无答案行。
 - [ ] 无字母、无动画、无每选项颜色。
-- [ ] Tooltip 固定 `C Helper — Ctrl+Alt+G`。
+- [ ] Tooltip 固定 `fuckRank — Ctrl+Alt+G`。
 
 ### 6.2 解析
 

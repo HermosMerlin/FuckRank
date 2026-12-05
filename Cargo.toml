@@ -1,17 +1,17 @@
 [package]
-name = "c-helper-rust"
+name = "fuckRank"
 version = "1.0.0"
 edition = "2021"
-description = "C语言题目后台助手 — Rust 重写版"
+description = "fuckRank — C语言题目后台助手（Rust 重写版）"
 license = "MIT"
 publish = false
 
 [lib]
-name = "c_helper_rust"
+name = "fuckrank"
 path = "src/lib.rs"
 
 [[bin]]
-name = "c_helper"
+name = "fuckRank"
 path = "src/main.rs"
 
 [dependencies]

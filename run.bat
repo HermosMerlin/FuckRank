@@ -15,11 +15,11 @@ if not exist "config.json" (
 )
 
 echo.
-echo [INFO] Starting C Helper (Rust)...
+echo [INFO] Starting fuckRank (Rust)...
 echo [INFO] Press Ctrl+Alt+G to trigger, right-click tray icon to exit.
 echo.
 
-target\release\c_helper.exe
+target\release\fuckRank.exe
 set EXITCODE=%errorlevel%
 
 echo.

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
-pub const TITLE: &str = "C Helper — Ctrl+Alt+G";
+pub const TITLE: &str = "fuckRank — Ctrl+Alt+G";
 
 pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<WorkerTask>) {
     let menu = Menu::new();
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn title_is_constant_and_matches_python() {
-        assert_eq!(TITLE, "C Helper — Ctrl+Alt+G");
+        assert_eq!(TITLE, "fuckRank — Ctrl+Alt+G");
     }
 
     #[test]
