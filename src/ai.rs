@@ -347,9 +347,9 @@ pub fn build_system_content(config: &Config) -> String {
         );
     }
 
-    // 语言以配置为准；即使题目要求其他语言，也按这里输出。
+    // 语言段用配置值填充；题目示例/要求与之冲突时，以配置为准。
     system_content.push_str(&format!(
-        "\n\n输出语言必须使用 {language}；如果题目要求使用其他语言，以 {language} 为准。"
+        "\n\n请使用 {language} 语言解答并输出代码；如果题目示例中的代码语言，或题目要求使用的语言，与 {language} 不同，一律以 {language} 为准。"
     ));
     system_content.push_str(ANSWER_PROTOCOL);
     system_content
@@ -560,7 +560,7 @@ mod tests {
         assert!(system.contains("[[UNSUPPORTED]]"));
         assert!(system.contains("多选题"));
         let kr = system.find("K&R").unwrap();
-        let language = system.find("输出语言必须使用").unwrap();
+        let language = system.find("请使用").unwrap();
         let protocol = system.find("先判断题目类型").unwrap();
         assert!(language > kr, "语言指令应在 K&R 之后");
         assert!(protocol > language, "协议必须是最后一条指令");
@@ -572,8 +572,9 @@ mod tests {
         let mut cfg = config();
         cfg.answer_language = "Python".to_string();
         let system = build_system_content(&cfg);
-        assert!(system.contains("输出语言必须使用 Python"));
-        assert!(system.contains("以 Python 为准"));
+        assert!(system.contains("请使用 Python 语言解答并输出代码"));
+        assert!(system.contains("题目示例中的代码语言"));
+        assert!(system.contains("一律以 Python 为准"));
         assert!(!system.contains("{answer_language}"));
     }
 
