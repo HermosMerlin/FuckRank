@@ -38,7 +38,7 @@
 
 ### 输出答案语言（`answer_language`）
 
-`config.json` 新增 `answer_language`，默认 `"C++"`，可设为 `"C"`、`"C++"`、`"Python"`、`"Java"` 等：
+`config.json` 中只保留 `answer_language` 作为提示词相关设置，默认 `"C++"`，可设为 `"C"`、`"C++"`、`"Python"`、`"Java"` 等：
 
 ```json
 {
@@ -46,7 +46,7 @@
 }
 ```
 
-默认 `system_prompt` 用 `{answer_language}` 占位符引用它；即使你自定义的 `system_prompt` 写死了某种语言，程序也会在最后追加一条“所有编程题必须使用该语言”的指令，并以该指令为准。
+提示词是内置的：只让模型“解答题目、直接输出答案”，并要求输出语言使用 `answer_language`；如果题目要求的语言与配置冲突，以 `answer_language` 为准。
 
 ---
 

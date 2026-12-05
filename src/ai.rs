@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
-/// 题型协议：由代码追加到用户 system_prompt 之后，保证选择题/判断题可解析。
+/// 题型协议：由代码追加到内置提示词之后，保证选择题/判断题可解析。
 pub const ANSWER_PROTOCOL: &str = "\n\n先判断题目类型，并严格按以下格式回答：\n\
 1. 单选题：第一行只输出 [[CHOICE:选项字母]]，例如 [[CHOICE:A]]。\n\
 2. 判断题（包括 A. 正确 / B. 错误 形式）：第一行只输出 [[BOOL:T]] 或 [[BOOL:F]]。\n\
@@ -336,8 +336,9 @@ pub fn build_system_content(config: &Config) -> String {
         }
     };
 
-    // system_prompt 可以用 {answer_language} 占位符引用配置字段。
-    let mut system_content = config.system_prompt.replace("{answer_language}", language);
+    // 提示词是内置的，配置里只保留 answer_language。
+    let mut system_content =
+        "你是一位编程专家。请解答用户给出的题目，直接输出答案，不要输出解释说明。".to_string();
 
     if config.output_mode == "optimized" {
         system_content.push_str(
@@ -346,9 +347,9 @@ pub fn build_system_content(config: &Config) -> String {
         );
     }
 
-    // 即使旧配置的 system_prompt 写死了 C 语言，也以这里为准。
+    // 语言以配置为准；即使题目要求其他语言，也按这里输出。
     system_content.push_str(&format!(
-        "\n\n重要：无论上面的 system_prompt 如何描述，所有编程题都必须使用 {language} 语言输出代码；如有冲突，以此处为准。"
+        "\n\n输出语言必须使用 {language}；如果题目要求使用其他语言，以 {language} 为准。"
     ));
     system_content.push_str(ANSWER_PROTOCOL);
     system_content
@@ -464,7 +465,6 @@ mod tests {
             long_pause_max_ms: 12000,
             output_mode: "optimized".to_string(),
             editor_auto_brace: false,
-            system_prompt: "test".to_string(),
             answer_language: "C++".to_string(),
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: false,
@@ -560,7 +560,7 @@ mod tests {
         assert!(system.contains("[[UNSUPPORTED]]"));
         assert!(system.contains("多选题"));
         let kr = system.find("K&R").unwrap();
-        let language = system.find("所有编程题都必须使用").unwrap();
+        let language = system.find("输出语言必须使用").unwrap();
         let protocol = system.find("先判断题目类型").unwrap();
         assert!(language > kr, "语言指令应在 K&R 之后");
         assert!(protocol > language, "协议必须是最后一条指令");
@@ -568,14 +568,13 @@ mod tests {
     }
 
     #[test]
-    fn language_placeholder_is_substituted() {
+    fn configured_language_is_in_fixed_prompt() {
         let mut cfg = config();
         cfg.answer_language = "Python".to_string();
-        cfg.system_prompt = "你是{answer_language}专家".to_string();
         let system = build_system_content(&cfg);
-        assert!(system.contains("你是Python专家"));
+        assert!(system.contains("输出语言必须使用 Python"));
+        assert!(system.contains("以 Python 为准"));
         assert!(!system.contains("{answer_language}"));
-        assert!(system.contains("必须使用 Python 语言"));
     }
 
     #[test]

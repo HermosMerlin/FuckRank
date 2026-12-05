@@ -13,11 +13,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str =
-    "你是一位{answer_language}编程专家。用户会粘贴一道编程题目，\
-请直接给出完整、可编译的{answer_language}代码作为答案。\
-注意：代码中不要包含任何注释，不要包含解释说明，只输出纯代码。";
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub api_key: String,
@@ -32,7 +27,6 @@ pub struct Config {
     pub long_pause_max_ms: u64,
     pub output_mode: String,
     pub editor_auto_brace: bool,
-    pub system_prompt: String,
     /// 输出代码使用的语言，例如 "C"、"C++"、"Python"。
     pub answer_language: String,
     pub typing_mode: String,
@@ -59,7 +53,6 @@ impl Default for Config {
             long_pause_max_ms: 12000,
             output_mode: "optimized".to_string(),
             editor_auto_brace: true,
-            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             answer_language: "C++".to_string(),
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
@@ -90,7 +83,6 @@ impl Config {
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
             "clipboard_watch_process_existing": true,
-            "system_prompt": DEFAULT_SYSTEM_PROMPT,
         })
     }
 
@@ -128,7 +120,9 @@ impl Config {
 
         let mut data = data.unwrap_or_else(Self::default_value);
 
-        // 向后兼容：旧版 config.json 没有剪贴板监听字段，读入时补齐并写回。
+        // 向后兼容：
+        // - 补齐新增字段（answer_language / 剪贴板监听）；
+        // - 移除已废弃的 system_prompt 字段。
         if let Value::Object(map) = &mut data {
             let template = Self::default_value();
             let mut changed = false;
@@ -145,16 +139,19 @@ impl Config {
                     }
                 }
             }
+            if map.remove("system_prompt").is_some() {
+                changed = true;
+            }
             if changed {
                 match serde_json::to_string_pretty(&data) {
                     Ok(text) => {
                         if let Err(e) = fs::write(p, format!("{text}\n")) {
-                            log::error!("补充配置字段后写盘失败: {} ({})", p.display(), e);
+                            log::error!("更新配置字段后写盘失败: {} ({})", p.display(), e);
                         } else {
-                            log::info!("已为配置文件补充剪贴板监听字段: {}", p.display());
+                            log::info!("已更新配置文件字段: {}", p.display());
                         }
                     }
-                    Err(e) => log::error!("补充配置字段后序列化失败: {e}"),
+                    Err(e) => log::error!("更新配置字段后序列化失败: {e}"),
                 }
             }
         }
@@ -177,7 +174,6 @@ impl Config {
             long_pause_max_ms: get_u64(v, "long_pause_max_ms", d.long_pause_max_ms),
             output_mode: get_str(v, "output_mode", &d.output_mode),
             editor_auto_brace: get_bool(v, "editor_auto_brace", d.editor_auto_brace),
-            system_prompt: get_str(v, "system_prompt", &d.system_prompt),
             answer_language: get_str(v, "answer_language", &d.answer_language),
             typing_mode: get_str(v, "typing_mode", &d.typing_mode),
             clipboard_watch_enabled: get_bool(
@@ -245,7 +241,6 @@ mod tests {
         assert_eq!(cfg.typing_delay_ms, 300);
         assert!(cfg.typing_jitter);
         assert_eq!(cfg.typing_jitter_range_ms, 100);
-        assert!(cfg.system_prompt.contains("{answer_language}"));
         assert_eq!(cfg.answer_language, "C++");
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
@@ -318,7 +313,6 @@ mod tests {
             "long_pause_max_ms",
             "output_mode",
             "editor_auto_brace",
-            "system_prompt",
             "answer_language",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
@@ -339,7 +333,7 @@ mod tests {
         write(&path, "garbage{{{ not json");
         let cfg = Config::load(&path);
         let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(data.get("system_prompt").is_some());
+        assert!(data.get("answer_language").is_some());
         assert_eq!(cfg.base_url, "");
         assert_eq!(cfg.model, "");
     }
@@ -348,7 +342,10 @@ mod tests {
     fn existing_config_gets_new_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        write(&path, r#"{"api_key": "sk-keep", "typing_mode": "auto"}"#);
+        write(
+            &path,
+            r#"{"api_key": "sk-keep", "typing_mode": "auto", "system_prompt": "old prompt"}"#,
+        );
         let cfg = Config::load(&path);
 
         // 原有字段不丢
@@ -358,6 +355,7 @@ mod tests {
         let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(data["answer_language"], "C++");
         assert_eq!(cfg.answer_language, "C++");
+        assert!(data.get("system_prompt").is_none(), "废弃字段应被移除");
         assert_eq!(data["clipboard_watch_enabled"], true);
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
         assert_eq!(data["clipboard_watch_process_existing"], true);
