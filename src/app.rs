@@ -12,11 +12,34 @@ use crossbeam_channel::unbounded;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE, WM_USER};
 
+struct InstanceMutex(HANDLE);
+
+impl Drop for InstanceMutex {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn acquire_instance_mutex(name: PCWSTR) -> Result<InstanceMutex, String> {
+    let handle = unsafe { CreateMutexW(None, true, name) }
+        .map_err(|e| format!("创建单实例互斥体失败: {e}"))?;
+    let guard = InstanceMutex(handle);
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Err("已有一个 fuckRank 实例在运行".to_string());
+    }
+    Ok(guard)
+}
+
 pub fn run() -> Result<(), String> {
+    let _instance_guard = acquire_instance_mutex(w!("Local\\fuckRank-single-instance"))?;
+
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "?".to_string());
@@ -145,5 +168,21 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
                 shared.sm.transition_from(State::Error, State::Idle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let name = w!("Local\\fuckRank-single-instance-unit-test");
+        let first = acquire_instance_mutex(name).expect("首次创建互斥体应成功");
+        let second = acquire_instance_mutex(name);
+        assert!(second.is_err(), "重复创建同名互斥体应被拒绝");
+        drop(first);
+        let third = acquire_instance_mutex(name);
+        assert!(third.is_ok(), "释放后应允许重新获取互斥体");
     }
 }
