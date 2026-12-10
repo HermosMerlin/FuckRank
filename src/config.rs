@@ -1,7 +1,8 @@
 //! 配置加载 —— 对应 core.py 的 `Config`。
 //!
-//! 行为与原版一致：
-//!   - 文件不存在 / 为空 / JSON 损坏时，自动写出完整模板；
+//! 行为约定：
+//!   - 文件不存在或为空白时，自动写出完整模板；
+//!   - 读取失败或 JSON 损坏时，保持原文件不动并回退到默认配置；
 //!   - 每个字段读取失败时回退到模板默认值。
 //!
 //! 新增（剪贴板监听功能）：
@@ -94,11 +95,23 @@ impl Config {
                 Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(&raw) {
                     Ok(v) => data = Some(v),
                     Err(e) => {
-                        log::warn!("配置文件 JSON 损坏，将重写为模板: {} ({})", p.display(), e)
+                        log::error!(
+                            "配置文件 JSON 损坏，已保持原文件不变并回退默认配置: {} ({})",
+                            p.display(),
+                            e
+                        );
+                        return Config::default();
                     }
                 },
                 Ok(_) => {}
-                Err(e) => log::warn!("读取配置文件失败，将重写为模板: {} ({})", p.display(), e),
+                Err(e) => {
+                    log::error!(
+                        "读取配置文件失败，已保持原文件不变并回退默认配置: {} ({})",
+                        p.display(),
+                        e
+                    );
+                    return Config::default();
+                }
             }
         }
 
@@ -106,7 +119,7 @@ impl Config {
             let template = Self::default_value();
             match serde_json::to_string_pretty(&template) {
                 Ok(text) => {
-                    if let Err(e) = fs::write(p, format!("{text}\n")) {
+                    if let Err(e) = write_atomic(p, &format!("{text}\n")) {
                         log::error!("写出配置模板失败: {} ({})", p.display(), e);
                     } else {
                         log::warn!("已自动生成配置模板: {}", p.display());
@@ -120,7 +133,7 @@ impl Config {
         let mut data = data.unwrap_or_else(Self::default_value);
 
         // 向后兼容：
-        // - 补齐新增字段（answer_language / 剪贴板监听）；
+        // - 补齐新增字段（answer_language / 剪贴板监听 / health_check_mode）；
         // - 移除已废弃字段（system_prompt / clipboard_watch_process_existing）。
         if let Value::Object(map) = &mut data {
             let template = Self::default_value();
@@ -146,7 +159,7 @@ impl Config {
             if changed {
                 match serde_json::to_string_pretty(&data) {
                     Ok(text) => {
-                        if let Err(e) = fs::write(p, format!("{text}\n")) {
+                        if let Err(e) = write_atomic(p, &format!("{text}\n")) {
                             log::error!("更新配置字段后写盘失败: {} ({})", p.display(), e);
                         } else {
                             log::info!("已更新配置文件字段: {}", p.display());
@@ -195,6 +208,20 @@ impl Config {
     pub fn api_base(&self) -> String {
         self.base_url.trim_end_matches('/').to_string()
     }
+}
+
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    fs::write(&tmp_path, content)?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn get_str(v: &Value, key: &str, default: &str) -> String {
@@ -324,15 +351,25 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_creates_template() {
+    fn invalid_json_preserves_file_and_returns_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        write(&path, "garbage{{{ not json");
+        let broken = r#"{"api_key": "sk-keep-me", broken"#;
+        write(&path, broken);
         let cfg = Config::load(&path);
-        let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(data.get("answer_language").is_some());
-        assert_eq!(cfg.base_url, "");
-        assert_eq!(cfg.model, "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(cfg, Config::default());
+        assert!(!dir.path().join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn unreadable_path_preserves_entry_and_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::create_dir(&path).unwrap();
+        let cfg = Config::load(&path);
+        assert!(path.is_dir());
+        assert_eq!(cfg, Config::default());
     }
 
     #[test]
@@ -364,10 +401,11 @@ mod tests {
         assert_eq!(data["health_check_mode"], "models");
         assert_eq!(cfg.health_check_mode, "models");
 
-        // 再次读取不应改动文件（幂等）
+        // 再次读取不应改动文件（幂等），且不应残留临时文件
         let before = fs::read_to_string(&path).unwrap();
         let _ = Config::load(&path);
         assert_eq!(before, fs::read_to_string(&path).unwrap());
+        assert!(!dir.path().join("config.json.tmp").exists());
     }
 
     #[test]
