@@ -231,7 +231,7 @@ impl AIClient {
             .to_string();
 
         if self.config.output_mode == "raw" {
-            Ok(content.trim().to_string())
+            Ok(extract_raw_answer(&content))
         } else {
             Ok(sanitize(&content))
         }
@@ -262,7 +262,8 @@ impl AIClient {
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        Ok(parse_classification(content))
+        let cleaned = strip_think(content);
+        Ok(parse_classification(&cleaned))
     }
 
     /// 启动时检查 API 可用性。返回 (是否可用, 状态信息)。
@@ -405,19 +406,83 @@ pub fn parse_classification(raw: &str) -> QuestionClass {
     }
 }
 
+fn think_closed_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<think>.*?</think>").unwrap())
+}
+
+fn think_unclosed_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<think>.*$").unwrap())
+}
+
+fn first_fence_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^[ \t]*```[^\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$").unwrap())
+}
+
+fn fence_open_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^```[^\r\n]*\s*").unwrap())
+}
+
+fn fence_close_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*```\s*$").unwrap())
+}
+
+/// 删除推理模型输出的 `<think>...</think>` 思考块（含未闭合尾部）。
+pub fn strip_think(text: &str) -> String {
+    let without_closed = think_closed_re().replace_all(text, "");
+    think_unclosed_re()
+        .replace(&without_closed, "")
+        .into_owned()
+}
+
+fn is_non_code_marker_first_line(text: &str) -> bool {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let upper = first.to_ascii_uppercase();
+    upper.starts_with("[[") && !upper.starts_with("[[CODE]]")
+}
+
+fn extract_first_fence(text: &str) -> Option<&str> {
+    first_fence_re()
+        .captures(text)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str())
+}
+
+fn extract_raw_answer(text: &str) -> String {
+    let stripped = strip_think(text);
+    let trimmed = stripped.trim();
+    if is_non_code_marker_first_line(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(code) = extract_first_fence(&stripped) {
+        return code.trim_matches(['\r', '\n']).to_string();
+    }
+    trimmed.to_string()
+}
+
 /// 清洗 AI 返回的 Markdown / 网页编辑器污染。
 pub fn sanitize(text: &str) -> String {
-    let mut text = text.trim().to_string();
+    let stripped = strip_think(text);
+    let trimmed = stripped.trim();
+    if is_non_code_marker_first_line(trimmed) {
+        return trimmed.to_string();
+    }
 
     // 1. 去掉 Markdown 围栏代码块标记
-    text = Regex::new(r"^```\w*\s*")
-        .unwrap()
-        .replace(&text, "")
-        .to_string();
-    text = Regex::new(r"\s*```\s*$")
-        .unwrap()
-        .replace(&text, "")
-        .to_string();
+    let text = if let Some(code) = extract_first_fence(&stripped) {
+        code.trim().to_string()
+    } else {
+        let opened = fence_open_re().replace(trimmed, "");
+        fence_close_re().replace(&opened, "").into_owned()
+    };
 
     // 2. 去掉末尾空行和反引号残留
     let mut lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
@@ -525,6 +590,49 @@ mod tests {
     fn sanitize_removes_markdown_fence() {
         let raw = "```c\nint main() {}\n```";
         assert_eq!(sanitize(raw), "int main() {}");
+    }
+
+    #[test]
+    fn sanitize_removes_non_word_fences_and_prose() {
+        assert_eq!(sanitize("```c++\nint main() {}\n```"), "int main() {}");
+        assert_eq!(
+            sanitize("```c#\nConsole.WriteLine();\n```"),
+            "Console.WriteLine();"
+        );
+        let with_prose = "下面是参考代码：\n```c++\nint a = 1;\n```\n说明完毕。\n```python\nprint(2)\n```";
+        assert_eq!(sanitize(with_prose), "int a = 1;");
+
+        let code_marker_with_fence = "[[code]]\n```cpp\nint main() {}\n```";
+        assert_eq!(sanitize(code_marker_with_fence), "int main() {}");
+
+        let choice_marker = "[[CHOICE:A]]\n```text\nunused\n```";
+        assert_eq!(sanitize(choice_marker), choice_marker);
+    }
+
+    #[test]
+    fn strip_think_and_raw_mode_preserve_indent() {
+        assert_eq!(
+            strip_think("<think>先思考\n再决定</think>\nint main() {}"),
+            "\nint main() {}"
+        );
+        assert_eq!(
+            strip_think("int main() {}\n<THINK>未闭合思考"),
+            "int main() {}\n"
+        );
+        assert_eq!(
+            sanitize("<think>推理过程</think>\n```c++\nint main() {}\n```"),
+            "int main() {}"
+        );
+
+        let raw_body = "<think>推理</think>\n说明：\n```python\n    def f():\n        return 1\n}\n```";
+        let http = FakeHttp::new(vec![ok_json(&chat_body(raw_body))]);
+        let mut cfg = config();
+        cfg.output_mode = "raw".to_string();
+        let client = AIClient::with_http(cfg, http, 0);
+        assert_eq!(
+            client.ask("q").unwrap(),
+            "    def f():\n        return 1\n}"
+        );
     }
 
     #[test]
