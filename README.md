@@ -132,6 +132,7 @@ cargo clippy --all-targets
 - 健康检测线程：IDLE / ERROR 时按 `health_check_mode` 执行探活（`models` 请求 `/models`，`passive` 跳过探活），成功后把状态拉回 READY。
 - 剪贴板监听线程：轮询、分类、投递任务。
 - `AtomicU64` epoch 用于强制重置时作废在途请求和输出。
+- 键盘模拟通过 `KEYBDINPUT.dwExtraInfo` 标记自身注入，钩子仅跳过本程序输出，外部虚拟键盘/远程输入仍可正常触发热键与手动打字。
 - 换行通过 `VK_RETURN` 发送；`KEYEVENTF_UNICODE` 的 `\n` 在多数编辑器里不会换行。
 
 ## 目录
@@ -156,6 +157,22 @@ tests/
 ├── clipboard_feature.rs 监听链路端到端
 └── output_control.rs    输出终止与标记保护
 ```
+
+## 待办与演进计划
+
+### 近期（Phase B 稳定性与体验）
+
+- 事件驱动剪贴板（`WM_CLIPBOARDUPDATE` + `GetClipboardSequenceNumber()`）替代轮询与 `write_marker` 覆写，并修复 `held` 清理与同轮双派发竞态；增加本地预过滤（长度/凭据/防自触发）。
+- 在途 HTTP 请求支持 `epoch` 主动取消（中断退避与重试）。
+- 剪贴板自动检查合并单次分类作答，并支持 SSE 流式输出（边收边打、降低体感延迟与长文本超时风险）。
+- 窗口焦点保护（Focus Guard，切窗自动暂停、回窗续打）、手动模式暂停/回退与最近答案缓存。
+- 编辑器与语言适配矩阵（Python 等缩进敏感语言保留相对缩进、`{`/`(`/`[`/`"`/`'` 自动配对策略与补全浮窗防护）。
+- 优化 `looks_like_*` 启发式，降低代码题误杀与英文/括号选项漏判。
+- 托盘右键快捷菜单与 `config.json` 热重载；托盘线程与健康检测线程改为事件驱动，优化 HiDPI 图标与判断题间距。
+
+### 暂缓 / 远期（按需再评估）
+
+- 多选题支持、多模型/多供应商分级路由与 Failover、剪贴板截图/OCR 多模态输入、题面+模板代码函数补全上下文、`--doctor` 自检命令与日志自动轮转。
 
 ## License
 
