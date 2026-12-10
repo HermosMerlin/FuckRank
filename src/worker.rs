@@ -38,8 +38,8 @@ pub struct Shared {
     pub running: Arc<AtomicBool>,
     pub main_tid: AtomicU32,
     epoch: AtomicU64,
-    /// 串行化「输出线程收尾」与「热键终止输出」，避免两者交错把状态写歪。
-    typing_lock: Mutex<()>,
+    /// 串行化「epoch 变更（重置/终止/退出）」与「状态迁移 / 答案写入」，避免竞态写歪状态。
+    control: Mutex<()>,
     ws: Mutex<WorkerState>,
 }
 
@@ -63,7 +63,7 @@ impl Shared {
             running,
             main_tid: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
-            typing_lock: Mutex::new(()),
+            control: Mutex::new(()),
             ws: Mutex::new(WorkerState::default()),
         }
     }
@@ -74,6 +74,14 @@ impl Shared {
 
     fn epoch_unchanged(&self, epoch: u64) -> bool {
         self.current_epoch() == epoch
+    }
+
+    fn with_epoch<R>(&self, epoch: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.epoch_unchanged(epoch) {
+            return None;
+        }
+        Some(f())
     }
 
     fn lock_ws(&self) -> std::sync::MutexGuard<'_, WorkerState> {
@@ -137,15 +145,17 @@ impl Shared {
     }
 
     pub fn do_request(self: &Arc<Self>, text: Option<String>) {
-        let epoch = self.current_epoch();
-        if !self.sm.transition(State::Requesting) {
-            return;
-        }
-
-        // 清空旧答案，避免请求期间残留上一题的选择/判断行
-        self.clear_answers();
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+        let epoch = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.sm.transition(State::Requesting) {
+                return;
+            }
+            // 清空旧答案，避免请求期间残留上一题的选择/判断行
+            self.clear_answers();
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+            self.current_epoch()
+        };
 
         let this = Arc::clone(self);
         std::thread::spawn(move || this.request_and_apply(epoch, text));
@@ -156,21 +166,25 @@ impl Shared {
     /// 先进入 REQUESTING（托盘立刻变黄），再在独立线程里判定题型；
     /// 判定通过后复用 `request_and_apply` 生成答案，否则回到 READY。
     pub fn auto_check(self: &Arc<Self>, text: String) {
-        if self.sm.state() != State::Ready {
+        let cur_state = self.sm.state();
+        if cur_state != State::Ready {
             log::info!(
                 "自动检查：当前状态 {}，跳过（{} 字符）",
-                self.sm.state().name(),
+                cur_state.name(),
                 text.chars().count()
             );
             return;
         }
-        let epoch = self.current_epoch();
-        if !self.sm.transition(State::Requesting) {
-            return;
-        }
-        self.clear_answers();
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+        let epoch = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.sm.transition_from(State::Ready, State::Requesting) {
+                return;
+            }
+            self.clear_answers();
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+            self.current_epoch()
+        };
         log::info!(
             "自动检查剪贴板（{} 字符），正在判定题型",
             text.chars().count()
@@ -179,30 +193,32 @@ impl Shared {
         let this = Arc::clone(self);
         std::thread::spawn(move || match this.ai.classify(&text) {
             Ok(class) if class.should_answer() => {
-                if !this.epoch_unchanged(epoch) {
+                if this
+                    .with_epoch(epoch, || {
+                        log::info!("题目判定为 {}，开始生成答案", class.name());
+                    })
+                    .is_none()
+                {
                     log::info!("自动检查已被强制重置取消");
                     return;
                 }
-                log::info!("题目判定为 {}，开始生成答案", class.name());
                 this.request_and_apply(epoch, Some(text));
             }
             Ok(class) => {
-                if !this.epoch_unchanged(epoch) {
-                    return;
-                }
-                log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
-                if this.sm.transition(State::Ready) {
-                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
-                }
+                this.with_epoch(epoch, || {
+                    log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
+                    if this.sm.transition_from(State::Requesting, State::Ready) {
+                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                    }
+                });
             }
             Err(e) => {
-                if !this.epoch_unchanged(epoch) {
-                    return;
-                }
-                log::warn!("题目判定失败: {e}；回到就绪，可重新复制题目重试");
-                if this.sm.transition(State::Ready) {
-                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
-                }
+                this.with_epoch(epoch, || {
+                    log::warn!("题目判定失败: {e}；回到就绪，可重新复制题目重试");
+                    if this.sm.transition_from(State::Requesting, State::Ready) {
+                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                    }
+                });
             }
         });
     }
@@ -223,10 +239,11 @@ impl Shared {
         if crate::clipboard::is_marker(&text) {
             // 标记是程序自己写的，不是题目：不要把它送给模型。
             log::warn!("剪贴板内容是程序标记，不发起请求；请先复制题目");
-            if self.epoch_unchanged(epoch) {
-                self.sm.transition(State::Ready);
-                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-            }
+            self.with_epoch(epoch, || {
+                if self.sm.transition_from(State::Requesting, State::Ready) {
+                    let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                }
+            });
             return;
         }
 
@@ -256,36 +273,39 @@ impl Shared {
         match parse_answer(&raw, &text) {
             None => {
                 // 选择题/判断题解析失败：保持就绪，不打字，可再按热键重试
-                if !self.epoch_unchanged(epoch) {
-                    return;
-                }
-                self.clear_answers();
-                let _ = self.tray.send(TrayCmd::SetAnswer(None));
-                self.sm.transition(State::Ready);
-                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-                log::warn!("答案解析失败或不可显示，保持就绪；请重试");
+                self.with_epoch(epoch, || {
+                    self.clear_answers();
+                    let _ = self.tray.send(TrayCmd::SetAnswer(None));
+                    if self.sm.transition_from(State::Requesting, State::Ready) {
+                        let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                    }
+                    log::warn!("答案解析失败或不可显示，保持就绪；请重试");
+                });
             }
             Some(answer) => {
-                if !self.epoch_unchanged(epoch) {
-                    return;
-                }
-                {
-                    let mut ws = self.lock_ws();
-                    ws.cached_answer = answer.text.clone();
-                    ws.answer = Some(answer.clone());
-                }
-                let _ = self.tray.send(TrayCmd::SetAnswer(Some(answer.clone())));
-                self.sm.transition(State::Ready);
-                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-                log::info!(
-                    "答案已就绪: {}，长度 {}",
-                    answer.kind.name(),
-                    answer.text.chars().count()
-                );
+                let is_code = answer.kind == AnswerKind::Code;
+                let applied = self.with_epoch(epoch, || {
+                    {
+                        let mut ws = self.lock_ws();
+                        ws.cached_answer = answer.text.clone();
+                        ws.answer = Some(answer.clone());
+                    }
+                    let _ = self.tray.send(TrayCmd::SetAnswer(Some(answer.clone())));
+                    if !self.sm.transition_from(State::Requesting, State::Ready) {
+                        return false;
+                    }
+                    let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                    log::info!(
+                        "答案已就绪: {}，长度 {}",
+                        answer.kind.name(),
+                        answer.text.chars().count()
+                    );
+                    true
+                });
 
                 // 新行为：程序题答案就绪后直接开始模拟输出，无需再按热键确认；
                 // 不想输入时按热键终止（TYPING -> IDLE）。
-                if answer.kind == AnswerKind::Code {
+                if applied == Some(true) && is_code {
                     log::info!("程序题答案已就绪，自动进入模拟输出");
                     self.start_output();
                 }
@@ -294,15 +314,17 @@ impl Shared {
     }
 
     fn fail_request(&self, epoch: u64, message: &str) {
-        if !self.epoch_unchanged(epoch) {
+        let handled = self.with_epoch(epoch, || {
+            log::error!("请求失败: {message}");
+            self.clear_answers();
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            if self.sm.transition_from(State::Requesting, State::Error) {
+                let _ = self.tray.send(TrayCmd::SetState(State::Error));
+            }
+        });
+        if handled.is_none() {
             log::info!("请求已被强制重置取消，忽略异常: {message}");
-            return;
         }
-        log::error!("请求失败: {message}");
-        self.clear_answers();
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        self.sm.transition(State::Error);
-        let _ = self.tray.send(TrayCmd::SetState(State::Error));
     }
 
     /// 按 `typing_mode` 开始模拟输出（auto = 立即逐字输出，manual = 逐字待命）。
@@ -344,16 +366,21 @@ impl Shared {
                 }
             }
 
-            {
-                let _guard = this.typing_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if this.epoch_unchanged(epoch) {
+            let finished_cleanly = this
+                .with_epoch(epoch, || {
                     this.clear_answers();
                     let _ = this.tray.send(TrayCmd::SetAnswer(None));
-                    this.sm.transition(State::Ready);
-                    let _ = this.tray.send(TrayCmd::SetState(State::Ready));
-                    log::info!("输出完成，系统就绪");
-                    this.write_clipboard_marker("答案输出完成");
-                }
+                    if this.sm.transition_from(State::Typing, State::Ready) {
+                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                        log::info!("输出完成，系统就绪");
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if finished_cleanly {
+                this.write_clipboard_marker("答案输出完成");
             }
         });
     }
@@ -363,30 +390,35 @@ impl Shared {
     /// 与托盘「强制重置」不同，这里只终止本次输出；回到 IDLE 后由健康检测
     /// 线程重新拉回 READY，因此不会破坏「健康检测成功后常驻」的设计。
     pub fn abort_typing(&self) {
-        let _guard = self.typing_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let transitioned = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 先作废在途输出：type_text 的 cancel 闭包会尽快停止发送按键。
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+            // 先作废在途输出：type_text 的 cancel 闭包会尽快停止发送按键。
+            self.epoch.fetch_add(1, Ordering::SeqCst);
 
-        // 手动输出模式没有后台线程，直接清空进度即可。
-        {
-            let mut ws = self.lock_ws();
-            ws.manual_chars.clear();
-            ws.manual_idx = 0;
-            ws.manual_active = false;
+            // 手动输出模式没有后台线程，直接清空进度即可。
+            {
+                let mut ws = self.lock_ws();
+                ws.manual_chars.clear();
+                ws.manual_idx = 0;
+                ws.manual_active = false;
+            }
+
+            if !self.sm.transition_from(State::Typing, State::Idle) {
+                // 输出刚好自然结束，状态已回到 READY：不要覆盖刚完成的答案。
+                log::info!("收到终止请求时输出已结束，忽略");
+                false
+            } else {
+                self.clear_answers();
+                let _ = self.tray.send(TrayCmd::SetAnswer(None));
+                let _ = self.tray.send(TrayCmd::SetState(State::Idle));
+                log::info!("输出已终止，回到空闲");
+                true
+            }
+        };
+        if transitioned {
+            self.write_clipboard_marker("终止输出");
         }
-
-        if !self.sm.transition(State::Idle) {
-            // 输出刚好自然结束，状态已回到 READY：不要覆盖刚完成的答案。
-            log::info!("收到终止请求时输出已结束，忽略");
-            return;
-        }
-
-        self.clear_answers();
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        let _ = self.tray.send(TrayCmd::SetState(State::Idle));
-        log::info!("输出已终止，回到空闲");
-        self.write_clipboard_marker("终止输出");
     }
 
     pub fn start_manual(&self) {
@@ -434,43 +466,68 @@ impl Shared {
     }
 
     pub fn terminate_manual(&self) {
-        {
-            let mut ws = self.lock_ws();
-            if !ws.manual_active {
-                return;
+        let transitioned = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut ws = self.lock_ws();
+                if !ws.manual_active {
+                    return;
+                }
+                ws.manual_active = false;
+                ws.manual_chars.clear();
+                ws.manual_idx = 0;
+                ws.cached_answer.clear();
+                ws.answer = None;
             }
-            ws.manual_active = false;
-            ws.manual_chars.clear();
-            ws.manual_idx = 0;
-            ws.cached_answer.clear();
-            ws.answer = None;
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            if self.sm.transition_from(State::Typing, State::Ready) {
+                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                log::info!("手动输出完成");
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            self.write_clipboard_marker("手动输出完成");
         }
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        self.sm.transition(State::Ready);
-        let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-        log::info!("手动输出完成");
-        self.write_clipboard_marker("手动输出完成");
     }
 
     pub fn force_reset(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         {
-            let mut ws = self.lock_ws();
-            ws.cached_answer.clear();
-            ws.answer = None;
-            ws.manual_chars.clear();
-            ws.manual_idx = 0;
-            ws.manual_active = false;
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut ws = self.lock_ws();
+                ws.cached_answer.clear();
+                ws.answer = None;
+                ws.manual_chars.clear();
+                ws.manual_idx = 0;
+                ws.manual_active = false;
+            }
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            self.sm.force_reset();
+            let _ = self.tray.send(TrayCmd::SetState(State::Idle));
         }
-        let _ = self.tray.send(TrayCmd::SetAnswer(None));
-        self.sm.force_reset();
-        let _ = self.tray.send(TrayCmd::SetState(State::Idle));
         self.write_clipboard_marker("强制重置为空闲");
     }
 
     /// 退出：停止所有后台循环，并让主线程的消息循环退出。
     pub fn shutdown(&self) {
-        self.running.store(false, Ordering::SeqCst);
+        {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            self.running.store(false, Ordering::SeqCst);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut ws = self.lock_ws();
+                ws.cached_answer.clear();
+                ws.answer = None;
+                ws.manual_chars.clear();
+                ws.manual_idx = 0;
+                ws.manual_active = false;
+            }
+            self.sm.force_reset();
+        }
         let _ = self.tray.send(TrayCmd::Stop);
         let tid = self.main_tid.load(Ordering::SeqCst);
         if tid != 0 {
