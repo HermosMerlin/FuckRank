@@ -96,12 +96,17 @@ pub trait HttpClient: Send + Sync {
     ) -> Result<HttpResponse, HttpError>;
 }
 
-/// 默认 `ureq` 实现。
-pub struct UreqClient;
+/// 默认 `ureq` 实现，复用持久连接池与 TLS 会话。
+pub struct UreqClient {
+    agent: ureq::Agent,
+}
 
 impl UreqClient {
     pub fn new() -> Self {
-        Self
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .build();
+        Self { agent }
     }
 }
 
@@ -121,16 +126,14 @@ impl HttpClient for UreqClient {
         connect_timeout_secs: u64,
         read_timeout_secs: u64,
     ) -> Result<HttpResponse, HttpError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(connect_timeout_secs))
-            .timeout_read(Duration::from_secs(read_timeout_secs))
-            .build();
-
         let mut req = if method.eq_ignore_ascii_case("GET") {
-            agent.get(url)
+            self.agent.get(url)
         } else {
-            agent.post(url)
+            self.agent.post(url)
         };
+        req = req.timeout(Duration::from_secs(
+            connect_timeout_secs.saturating_add(read_timeout_secs),
+        ));
         for (key, value) in headers {
             req = req.set(key, value);
         }
@@ -141,37 +144,46 @@ impl HttpClient for UreqClient {
         };
 
         match result {
-            Ok(resp) => Ok(to_response(resp)),
+            Ok(resp) => to_response(resp),
             // ureq 把 4xx/5xx 也当作 Err(Status)，这里统一转成正常响应交给上层判断。
-            Err(ureq::Error::Status(_, resp)) => Ok(to_response(resp)),
+            Err(ureq::Error::Status(_, resp)) => to_response(resp),
             Err(ureq::Error::Transport(t)) => {
                 let text = t.to_string();
                 let lower = text.to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
-                    Err(HttpError::Timeout)
-                } else if lower.contains("connection")
-                    || lower.contains("dns")
-                    || lower.contains("refused")
-                    || lower.contains("resolve")
-                {
-                    Err(HttpError::Connection(text))
-                } else {
-                    Err(HttpError::Other(text))
+                match t.kind() {
+                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                        Err(HttpError::Connection(text))
+                    }
+                    _ if lower.contains("timed out") || lower.contains("timeout") => {
+                        Err(HttpError::Timeout)
+                    }
+                    _ if lower.contains("connection")
+                        || lower.contains("dns")
+                        || lower.contains("refused")
+                        || lower.contains("resolve") =>
+                    {
+                        Err(HttpError::Connection(text))
+                    }
+                    _ => Err(HttpError::Other(text)),
                 }
             }
         }
     }
 }
 
-fn to_response(resp: ureq::Response) -> HttpResponse {
+fn to_response(resp: ureq::Response) -> Result<HttpResponse, HttpError> {
+    let status = resp.status();
     let retry_after = resp
         .header("retry-after")
         .and_then(|v| v.trim().parse::<u64>().ok());
-    HttpResponse {
-        status: resp.status(),
-        body: resp.into_string().unwrap_or_default(),
+    let body = resp
+        .into_string()
+        .map_err(|e| HttpError::Connection(format!("读取响应体失败: {e}")))?;
+    Ok(HttpResponse {
+        status,
+        body,
         retry_after,
-    }
+    })
 }
 
 pub struct AIClient {
@@ -205,12 +217,11 @@ impl AIClient {
     pub fn ask(&self, question: &str) -> Result<String, String> {
         let system_content = build_system_content(&self.config);
         let payload = build_chat_payload(&self.config, question, &system_content, 0.2);
-        let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         let url = format!("{}/chat/completions", self.base_url);
 
-        let resp = self.post_with_retry(&url, &body)?;
+        let resp = self.send_chat_request(&url, payload)?;
         if resp.status != 200 {
-            return Err(format!("API 请求失败: 状态码 {}", resp.status));
+            return Err(format_api_error("API 请求失败", resp.status, &resp.body));
         }
 
         let data: Value = serde_json::from_str(&resp.body)
@@ -235,12 +246,11 @@ impl AIClient {
     /// 新增：判定文本是否为需要作答的题目，以及题型。
     pub fn classify(&self, text: &str) -> Result<QuestionClass, String> {
         let payload = build_chat_payload(&self.config, text, CLASSIFIER_PROMPT, 0.0);
-        let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         let url = format!("{}/chat/completions", self.base_url);
 
-        let resp = self.post_with_retry(&url, &body)?;
+        let resp = self.send_chat_request(&url, payload)?;
         if resp.status != 200 {
-            return Err(format!("题目分类请求失败: 状态码 {}", resp.status));
+            return Err(format_api_error("题目分类请求失败", resp.status, &resp.body));
         }
         let data: Value = serde_json::from_str(&resp.body)
             .map_err(|e| format!("题目分类返回内容不是合法 JSON: {e}"))?;
@@ -276,8 +286,25 @@ impl AIClient {
         }
     }
 
+    fn send_chat_request(&self, url: &str, mut payload: Value) -> Result<HttpResponse, String> {
+        let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        let resp = self.post_with_retry(url, &body)?;
+        if resp.status == 400
+            && resp.body.to_ascii_lowercase().contains("temperature")
+            && payload
+                .as_object_mut()
+                .and_then(|obj| obj.remove("temperature"))
+                .is_some()
+        {
+            let retry_body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            return self.post_with_retry(url, &retry_body);
+        }
+        Ok(resp)
+    }
+
     fn post_with_retry(&self, url: &str, body: &str) -> Result<HttpResponse, String> {
         const MAX_RETRIES: u32 = 3;
+        const MAX_TIMEOUT_RETRIES: u32 = 1;
         const RETRYABLE: &[u16] = &[429, 500, 502, 503, 504];
         let headers = vec![
             (
@@ -287,13 +314,23 @@ impl AIClient {
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
 
+        let mut timeout_retries = 0u32;
         for attempt in 0..=MAX_RETRIES {
             match self.http.request("POST", url, &headers, Some(body), 5, 60) {
                 Ok(resp) if RETRYABLE.contains(&resp.status) && attempt < MAX_RETRIES => {
                     self.sleep_backoff(attempt, resp.retry_after);
                 }
                 Ok(resp) => return Ok(resp),
-                Err(_) if attempt < MAX_RETRIES => {
+                Err(HttpError::Timeout) => {
+                    if timeout_retries < MAX_TIMEOUT_RETRIES && attempt < MAX_RETRIES {
+                        timeout_retries += 1;
+                        self.sleep_backoff(attempt, None);
+                    } else {
+                        return Err(HttpError::Timeout.to_string());
+                    }
+                }
+                Err(err @ HttpError::Connection(_)) if attempt < MAX_RETRIES => {
+                    let _ = err;
                     self.sleep_backoff(attempt, None);
                 }
                 Err(e) => return Err(e.to_string()),
@@ -303,15 +340,55 @@ impl AIClient {
     }
 
     fn sleep_backoff(&self, attempt: u32, retry_after: Option<u64>) {
-        let delay_ms = match retry_after {
-            Some(secs) => secs.saturating_mul(1000),
-            None => self
-                .retry_base_delay_ms
-                .saturating_mul(1u64 << attempt.min(10)),
-        };
+        if self.retry_base_delay_ms == 0 {
+            return;
+        }
+        let delay_ms = backoff_delay_ms(self.retry_base_delay_ms, attempt, retry_after);
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
+    }
+}
+
+fn backoff_delay_ms(base_delay_ms: u64, attempt: u32, retry_after: Option<u64>) -> u64 {
+    const MAX_RETRY_AFTER_SECS: u64 = 30;
+    match retry_after {
+        Some(secs) => secs.min(MAX_RETRY_AFTER_SECS).saturating_mul(1000),
+        None => base_delay_ms.saturating_mul(1u64 << attempt.min(10)),
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let prefix: String = s.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
+}
+
+fn format_api_error(prefix: &str, status: u16, body: &str) -> String {
+    const MAX_ERROR_DETAIL_CHARS: usize = 200;
+    let parsed_msg = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+    let raw_detail = parsed_msg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| body.trim());
+    if raw_detail.is_empty() {
+        format!("{prefix}: 状态码 {status}")
+    } else {
+        let detail = truncate_chars(raw_detail, MAX_ERROR_DETAIL_CHARS);
+        format!("{prefix}: 状态码 {status} ({detail})")
     }
 }
 
@@ -916,6 +993,106 @@ mod tests {
         let err = client.ask("q").unwrap_err();
         assert!(err.contains("503"), "err={err}");
         assert_eq!(http.calls.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn retry_policy_handles_timeout_other_connection_and_retry_after() {
+        // Timeout 最多重试 1 次（共 2 次请求）
+        let timeout_http = FakeHttp::new(vec![Err(HttpError::Timeout), Err(HttpError::Timeout)]);
+        let client = AIClient::with_http(config(), timeout_http.clone(), 0);
+        assert!(client.ask("q").is_err());
+        assert_eq!(timeout_http.calls.lock().unwrap().len(), 2);
+
+        // Other 不重试（仅 1 次请求）
+        let other_http = FakeHttp::new(vec![Err(HttpError::Other("bad tls".into()))]);
+        let client = AIClient::with_http(config(), other_http.clone(), 0);
+        let err = client.ask("q").unwrap_err();
+        assert!(err.contains("bad tls"), "err={err}");
+        assert_eq!(other_http.calls.lock().unwrap().len(), 1);
+
+        // Connection 最多重试 3 次（共 4 次请求）
+        let conn_http = FakeHttp::new(vec![
+            Err(HttpError::Connection("c1".into())),
+            Err(HttpError::Connection("c2".into())),
+            Err(HttpError::Connection("c3".into())),
+            Err(HttpError::Connection("c4".into())),
+        ]);
+        let client = AIClient::with_http(config(), conn_http.clone(), 0);
+        assert!(client.ask("q").is_err());
+        assert_eq!(conn_http.calls.lock().unwrap().len(), 4);
+
+        // 429 + Retry-After 可重试恢复，且 Retry-After 上限为 30 秒
+        assert_eq!(backoff_delay_ms(1000, 0, Some(120)), 30_000);
+        assert_eq!(backoff_delay_ms(1000, 0, Some(5)), 5_000);
+        let rate_limited = FakeHttp::new(vec![
+            Ok(HttpResponse {
+                status: 429,
+                body: String::new(),
+                retry_after: Some(120),
+            }),
+            ok_json(&chat_body("int main() {}")),
+        ]);
+        let client = AIClient::with_http(config(), rate_limited.clone(), 0);
+        assert_eq!(client.ask("q").unwrap(), "int main() {}");
+        assert_eq!(rate_limited.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn non_200_surfaces_server_error_message_and_truncates() {
+        let json_err = json!({"error": {"message": "invalid model specified"}}).to_string();
+        let long_cn = "错误".repeat(150); // 300 字符，测试安全截断
+        let http = FakeHttp::new(vec![
+            Ok(HttpResponse {
+                status: 404,
+                body: json_err,
+                retry_after: None,
+            }),
+            Ok(HttpResponse {
+                status: 403,
+                body: long_cn,
+                retry_after: None,
+            }),
+        ]);
+        let client = AIClient::with_http(config(), http, 0);
+
+        let err1 = client.ask("q").unwrap_err();
+        assert!(err1.contains("404"), "err1={err1}");
+        assert!(err1.contains("invalid model specified"), "err1={err1}");
+
+        let err2 = client.classify("q").unwrap_err();
+        assert!(err2.contains("403"), "err2={err2}");
+        let detail = err2.split('(').nth(1).unwrap().trim_end_matches(')');
+        assert!(detail.chars().count() <= 200, "detail len={}", detail.chars().count());
+    }
+
+    #[test]
+    fn http_400_with_temperature_retries_without_temperature() {
+        let http = FakeHttp::new(vec![
+            Ok(HttpResponse {
+                status: 400,
+                body: r#"{"error":{"message":"Unsupported parameter: Temperature is not supported"}}"#
+                    .to_string(),
+                retry_after: None,
+            }),
+            ok_json(&chat_body("int main() {}")),
+            Ok(HttpResponse {
+                status: 400,
+                body: r#"{"error":{"message":"bad request"}}"#.to_string(),
+                retry_after: None,
+            }),
+        ]);
+        let client = AIClient::with_http(config(), http.clone(), 0);
+        assert_eq!(client.ask("q").unwrap(), "int main() {}");
+
+        let err = client.ask("q").unwrap_err();
+        assert!(err.contains("400"), "err={err}");
+
+        let calls = http.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let first: Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        let second: Value = serde_json::from_str(calls[1].2.as_ref().unwrap()).unwrap();
+        assert!(first.get("temperature").is_some());
+        assert!(second.get("temperature").is_none());
     }
 
     #[test]
