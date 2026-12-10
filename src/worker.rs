@@ -598,7 +598,9 @@ impl Shared {
         let tid = self.main_tid.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                if let Err(e) = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) {
+                    log::warn!("向主线程发送 WM_QUIT 失败: {e}");
+                }
             }
         }
     }

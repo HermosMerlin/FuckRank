@@ -12,7 +12,9 @@ use crossbeam_channel::unbounded;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE, WM_USER};
 
 pub fn run() -> Result<(), String> {
     let cwd = std::env::current_dir()
@@ -44,6 +46,11 @@ pub fn run() -> Result<(), String> {
         last_clip.clone(),
         running.clone(),
     ));
+    // 强制创建主线程消息队列后再公开 main_tid，避免早期 Quit 时 PostThreadMessageW 失败
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, HWND::default(), WM_USER, WM_USER, PM_NOREMOVE);
+    }
     shared
         .main_tid
         .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
@@ -83,14 +90,14 @@ pub fn run() -> Result<(), String> {
 
     log::info!("fuckRank (Rust) 已启动，按 Ctrl+Alt+G 开始");
     // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
-    hotkey::run(sm, worker_tx, config.typing_mode == "manual")?;
+    let res = hotkey::run(sm, worker_tx, config.typing_mode == "manual");
 
-    // 消息循环退出后收尾
+    // 无论热键循环正常退出还是出错返回，都执行统一清理
     running.store(false, Ordering::SeqCst);
     let _ = tray_tx.send(TrayCmd::Stop);
     std::thread::sleep(Duration::from_millis(100));
     log::info!("fuckRank (Rust) 已退出");
-    Ok(())
+    res
 }
 
 fn wait_error_backoff(sm: &StateMachine, running: &AtomicBool, total: Duration) -> bool {
