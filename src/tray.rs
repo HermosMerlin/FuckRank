@@ -32,6 +32,7 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
 
     let mut state = State::Idle;
     let mut answer: Option<Answer> = None;
+    let mut last_error: Option<String> = None;
 
     let tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -60,18 +61,25 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
         loop {
             match rx.try_recv() {
                 Ok(TrayCmd::SetState(next)) => {
+                    let cleared = should_clear_error(next) && last_error.take().is_some();
                     if next != state {
                         state = next;
                         let _ = tray.set_icon(Some(make_icon(state, answer.as_ref())));
-                        let _ = tray.set_tooltip(Some(TITLE));
+                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
+                    } else if cleared {
+                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
                     }
                 }
                 Ok(TrayCmd::SetAnswer(next)) => {
                     answer = next;
                     if state == State::Ready {
                         let _ = tray.set_icon(Some(make_icon(state, answer.as_ref())));
-                        let _ = tray.set_tooltip(Some(TITLE));
+                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
                     }
+                }
+                Ok(TrayCmd::SetError(err)) => {
+                    last_error = err.filter(|s| !s.is_empty());
+                    let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
                 }
                 Ok(TrayCmd::Stop) => {
                     let _ = tray.set_visible(false);
@@ -92,6 +100,24 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
         }
 
         std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+fn should_clear_error(state: State) -> bool {
+    matches!(state, State::Ready | State::Requesting | State::Typing)
+}
+
+fn format_tooltip(error: Option<&str>) -> String {
+    match error {
+        Some(msg) if !msg.is_empty() => {
+            let full = format!("{TITLE}\n错误：{msg}");
+            if full.chars().count() <= 120 {
+                full
+            } else {
+                full.chars().take(120).collect()
+            }
+        }
+        _ => TITLE.to_string(),
     }
 }
 
@@ -120,5 +146,31 @@ mod tests {
         ] {
             let _ = make_icon(state, None);
         }
+    }
+
+    #[test]
+    fn format_tooltip_without_error_returns_title() {
+        assert_eq!(format_tooltip(None), TITLE);
+        assert_eq!(format_tooltip(Some("")), TITLE);
+    }
+
+    #[test]
+    fn format_tooltip_with_error_appends_and_truncates() {
+        let short = format_tooltip(Some("连接超时"));
+        assert_eq!(short, format!("{TITLE}\n错误：连接超时"));
+
+        let long_msg = "错".repeat(150);
+        let truncated = format_tooltip(Some(&long_msg));
+        assert_eq!(truncated.chars().count(), 120);
+        assert!(truncated.starts_with(TITLE));
+    }
+
+    #[test]
+    fn error_cleared_only_on_active_states() {
+        assert!(should_clear_error(State::Ready));
+        assert!(should_clear_error(State::Requesting));
+        assert!(should_clear_error(State::Typing));
+        assert!(!should_clear_error(State::Idle));
+        assert!(!should_clear_error(State::Error));
     }
 }

@@ -341,6 +341,7 @@ impl Shared {
             self.clear_answers();
             let _ = self.tray.send(TrayCmd::SetAnswer(None));
             if self.sm.transition_from(State::Requesting, State::Error) {
+                let _ = self.tray.send(TrayCmd::SetError(Some(message.to_string())));
                 let _ = self.tray.send(TrayCmd::SetState(State::Error));
             }
         });

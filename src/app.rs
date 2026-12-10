@@ -162,7 +162,10 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
             }
         } else {
             log::error!("[FAIL] {message}");
-            shared.sm.transition_from(state, State::Error);
+            let entered_error = shared.sm.transition_from(state, State::Error);
+            if entered_error || (state == State::Error && shared.sm.state() == State::Error) {
+                let _ = shared.tray.send(TrayCmd::SetError(Some(message)));
+            }
             log::info!("10 秒后重新检测...");
             if wait_error_backoff(&shared.sm, &running, Duration::from_secs(10)) {
                 shared.sm.transition_from(State::Error, State::Idle);

@@ -28,5 +28,6 @@ pub enum WorkerTask {
 pub enum TrayCmd {
     SetState(State),
     SetAnswer(Option<Answer>),
+    SetError(Option<String>),
     Stop,
 }
