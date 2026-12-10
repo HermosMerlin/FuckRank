@@ -82,25 +82,38 @@ pub fn is_hotkey(vk: u32, ctrl_down: bool, alt_down: bool) -> bool {
     vk == VK_G.0 as u32 && ctrl_down && alt_down
 }
 
+/// 仅物理按键的 keydown 才允许触发全局热键，注入事件绝不触发。
+fn is_physical_hotkey(
+    vk: u32,
+    is_keydown: bool,
+    injected: bool,
+    ctrl_down: bool,
+    alt_down: bool,
+) -> bool {
+    !injected && is_keydown && is_hotkey(vk, ctrl_down, alt_down)
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(ctx) = HOOK_CTX.get() {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let message = wparam.0 as u32;
             let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
 
-            if is_keydown && kb.vkCode == VK_G.0 as u32 {
+            if !injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
                 let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                if is_hotkey(kb.vkCode, ctrl, alt) {
+                if is_physical_hotkey(kb.vkCode, is_keydown, injected, ctrl, alt) {
                     ctx.trigger();
+                    return LRESULT(1);
                 }
             }
 
             let action = classify_manual_key(
                 kb.vkCode,
                 is_keydown,
-                (kb.flags.0 & LLKHF_INJECTED) != 0,
+                injected,
                 ctx.manual_mode,
                 ctx.sm.state(),
             );
@@ -164,6 +177,13 @@ mod tests {
         assert!(!is_hotkey(VK_G.0 as u32, true, false));
         assert!(!is_hotkey(VK_G.0 as u32, false, true));
         assert!(!is_hotkey(VK_A.0 as u32, true, true));
+    }
+
+    #[test]
+    fn injected_hotkey_never_triggers() {
+        assert!(!is_physical_hotkey(VK_G.0 as u32, true, true, true, true));
+        assert!(!is_physical_hotkey(VK_G.0 as u32, false, false, true, true));
+        assert!(is_physical_hotkey(VK_G.0 as u32, true, false, true, true));
     }
 
     #[test]
