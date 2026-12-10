@@ -96,29 +96,31 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     input
 }
 
-fn send_inputs(inputs: &[INPUT]) {
-    unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+fn send_inputs(inputs: &[INPUT]) -> bool {
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
 }
 
-fn send_unicode(ch: char) {
+fn send_unicode(ch: char) -> bool {
     let mut buf = [0u16; 2];
     for unit in ch.encode_utf16(&mut buf) {
         let down = key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE);
         let up = key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
-        send_inputs(&[down, up]);
+        if !send_inputs(&[down, up]) {
+            return false;
+        }
     }
+    true
 }
 
-fn press_vk(vk: VIRTUAL_KEY, extended: bool) {
+fn press_vk(vk: VIRTUAL_KEY, extended: bool) -> bool {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     let down = key_input(vk, 0, flags);
     let up = key_input(vk, 0, flags | KEYEVENTF_KEYUP);
-    send_inputs(&[down, up]);
+    send_inputs(&[down, up])
 }
 
 /// 单个字符应该用哪种按键方式输出。
@@ -167,17 +169,20 @@ impl Typer {
         Self { config }
     }
 
-    /// 输出单个字符，不含延迟和布局切换。
-    pub fn type_char(&self, ch: char) {
-        match keystroke_for(ch) {
+    /// 输出单个字符，不含延迟和布局切换；注入失败时返回 false。
+    pub fn type_char(&self, ch: char) -> bool {
+        let ok = match keystroke_for(ch) {
             KeyStroke::Enter => press_vk(VK_RETURN, false),
             KeyStroke::Unicode(ch) => send_unicode(ch),
+        };
+        if !ok {
+            return false;
         }
         // editor_auto_brace：输出 { 后删除编辑器自动补全的 }
         if ch == '{' && self.config.editor_auto_brace {
-            press_vk(VK_END, true);
-            press_vk(VK_BACK, false);
+            return press_vk(VK_END, true) && press_vk(VK_BACK, false);
         }
+        true
     }
 
     /// 在前台窗口模拟逐字输入；`cancel` 返回 true 时立即停止并返回 false。
@@ -218,7 +223,10 @@ impl Typer {
                 log::info!("输出被中断，剩余 {} 字符未输出", total - i);
                 return false;
             }
-            self.type_char(ch);
+            if !self.type_char(ch) {
+                log::error!("按键注入失败，目标窗口可能以管理员权限运行或处于安全桌面");
+                return false;
+            }
 
             let mut delay = base_delay;
             if jitter > 0.0 {
