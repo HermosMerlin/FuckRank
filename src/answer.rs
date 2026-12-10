@@ -63,8 +63,12 @@ impl Answer {
     }
 }
 
-const TRUE_VALUES: &[&str] = &["T", "TRUE", "对", "正确", "是", "√", "YES", "Y"];
-const FALSE_VALUES: &[&str] = &["F", "FALSE", "错", "错误", "否", "×", "NO", "N"];
+const TRUE_VALUES: &[&str] = &[
+    "T", "TRUE", "对", "正确", "是", "√", "✓", "✔", "YES", "Y",
+];
+const FALSE_VALUES: &[&str] = &[
+    "F", "FALSE", "错", "错误", "否", "×", "✗", "✘", "NO", "N",
+];
 
 fn marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -113,11 +117,24 @@ pub fn parse_answer(raw: &str, question: &str) -> Option<Answer> {
     }
 
     let first = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let normalized_first = nfkc(first);
+    let trimmed_first =
+        normalized_first.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+    let upper_first = trimmed_first.to_ascii_uppercase();
 
-    // 可选 [[CODE]] 标记：剥离后按代码处理。
-    if first.starts_with("[[CODE]]") {
-        let idx = raw.find("[[CODE]]")?;
-        let code = raw[idx + "[[CODE]]".len()..].trim_start_matches(['\r', '\n']);
+    // 可选 [[CODE]] 标记（不区分大小写）：剥离后按代码处理。
+    if upper_first.starts_with("[[CODE]]") {
+        let idx = raw.find(first)?;
+        let rest = &raw[idx + first.len()..];
+        let same_line_tail = trimmed_first["[[CODE]]".len()..]
+            .trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+        let code_owned;
+        let code = if same_line_tail.is_empty() {
+            rest.trim_start_matches(['\r', '\n'])
+        } else {
+            code_owned = format!("{same_line_tail}{rest}");
+            code_owned.as_str()
+        };
         return if code.trim().is_empty() {
             None
         } else {
@@ -125,12 +142,11 @@ pub fn parse_answer(raw: &str, question: &str) -> Option<Answer> {
         };
     }
 
-    let normalized_first = nfkc(first);
-    if normalized_first.starts_with("[[UNSUPPORTED]]") {
+    if upper_first.starts_with("[[UNSUPPORTED]]") {
         return None;
     }
 
-    let caps = match marker_re().captures(&normalized_first) {
+    let caps = match marker_re().captures(trimmed_first) {
         Some(c) => c,
         None => {
             if looks_like_boolean(question) || looks_like_choice(question) {
@@ -249,10 +265,14 @@ mod tests {
             ("[[BOOL:TRUE]]", true),
             ("[[BOOL:正确]]", true),
             ("[[BOOL:√]]", true),
+            ("[[BOOL:✓]]", true),
+            ("[[BOOL:✔]]", true),
             ("[[BOOL:F]]", false),
             ("[[BOOL:FALSE]]", false),
             ("[[BOOL:错误]]", false),
             ("[[BOOL:×]]", false),
+            ("[[BOOL:✗]]", false),
+            ("[[BOOL:✘]]", false),
         ];
         for (raw, expected) in cases {
             let a = parse_answer(raw, "判断题").unwrap_or_else(|| panic!("raw={raw}"));
@@ -299,6 +319,32 @@ mod tests {
         let a = parse_answer(raw, "写一个C程序").unwrap();
         assert_eq!(a.kind, AnswerKind::Code);
         assert_eq!(a.text, "int main() { return 0; }");
+    }
+
+    #[test]
+    fn decorated_and_case_insensitive_markers() {
+        assert_eq!(
+            parse_answer("`[[CHOICE:A]]`", "单选题"),
+            Some(Answer::single("A"))
+        );
+        assert_eq!(
+            parse_answer("**[[choice:c]]**", "单选题"),
+            Some(Answer::single("C"))
+        );
+        assert_eq!(
+            parse_answer("**`[[BOOL:✓]]`**", "判断题"),
+            Some(Answer::boolean(true))
+        );
+        assert_eq!(
+            parse_answer("[[bool:✘]]", "判断题"),
+            Some(Answer::boolean(false))
+        );
+        assert!(parse_answer("`[[unsupported]]`", "多选题").is_none());
+        assert!(parse_answer("**[[UNSUPPORTED]]**", "题目").is_none());
+
+        let code = parse_answer("**[[code]]**\nint main() { return 0; }", "写程序").unwrap();
+        assert_eq!(code.kind, AnswerKind::Code);
+        assert_eq!(code.text, "int main() { return 0; }");
     }
 
     #[test]
