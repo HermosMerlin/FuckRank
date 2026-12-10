@@ -644,7 +644,13 @@ fn count_code_braces(text: &str) -> (usize, usize) {
                     i += 1;
                 }
                 b'\'' => {
-                    state = ScanState::SingleQuote;
+                    // 跳过 C++14 数字分隔符（如 1'000'000、0xFF'FF），但保留 u8'x' 字符字面量。
+                    let prev_hex = i > 0 && bytes[i - 1].is_ascii_hexdigit();
+                    let next_hex = bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit);
+                    let is_u8_prefix = i >= 2 && &bytes[i - 2..i] == b"u8";
+                    if !(prev_hex && next_hex && !is_u8_prefix) {
+                        state = ScanState::SingleQuote;
+                    }
                     i += 1;
                 }
                 b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -676,7 +682,10 @@ fn count_code_braces(text: &str) -> (usize, usize) {
                 }
             }
             ScanState::SingleQuote => {
-                if b == b'\\' && i + 1 < bytes.len() {
+                if b == b'\n' {
+                    state = ScanState::Code;
+                    i += 1;
+                } else if b == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else {
                     if b == b'\'' {
@@ -871,6 +880,17 @@ mod tests {
 
         let with_extra = format!("{raw}\n}}");
         assert_eq!(sanitize(&with_extra), raw);
+
+        let cpp_digit_sep = concat!(
+            "const int MOD = 1'000'000'007;\n",
+            "int main() {\n",
+            "    int x = 100'000;\n",
+            "    int hex = 0xFF'FF;\n",
+            "    char b = u8'}';\n",
+            "    return 0;\n",
+            "}"
+        );
+        assert_eq!(sanitize(cpp_digit_sep), cpp_digit_sep);
     }
 
     #[test]
