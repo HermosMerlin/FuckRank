@@ -93,8 +93,23 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn wait_error_backoff(sm: &StateMachine, running: &AtomicBool, total: Duration) -> bool {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if !running.load(Ordering::SeqCst) || sm.state() != State::Error {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining = deadline - now;
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::SeqCst) {
         let state = shared.sm.state();
         // 只在灰色(IDLE)或红色(ERROR)时执行检测，避免干扰业务
         if state != State::Idle && state != State::Error {
@@ -104,20 +119,24 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
 
         log::info!("正在检测 API...");
         let (ok, message) = shared.ai.health_check();
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
         if ok {
             log::info!("[OK] {message}");
             // 检测成功后不能退出：强制重置会把状态打回 IDLE，
             // 而 IDLE -> READY 只能由这里驱动。
             // 进入 READY 后写标记，把启动前复制的内容从比较基线里隔离掉。
-            if shared.sm.transition(State::Ready) {
+            if shared.sm.transition_from(state, State::Ready) {
                 shared.write_clipboard_marker("健康检查完成");
             }
         } else {
             log::error!("[FAIL] {message}");
-            shared.sm.transition(State::Error);
+            shared.sm.transition_from(state, State::Error);
             log::info!("10 秒后重新检测...");
-            std::thread::sleep(Duration::from_secs(10));
-            shared.sm.transition(State::Idle);
+            if wait_error_backoff(&shared.sm, &running, Duration::from_secs(10)) {
+                shared.sm.transition_from(State::Error, State::Idle);
+            }
         }
     }
 }
