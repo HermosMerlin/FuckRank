@@ -253,8 +253,7 @@ impl AIClient {
             return Err("题目分类返回空 choices".to_string());
         }
         let content = message_text(&choices[0]);
-        let cleaned = strip_think(&content);
-        Ok(parse_classification(&cleaned))
+        Ok(parse_classification(&content))
     }
 
     /// 启动时检查 API 可用性。返回 (是否可用, 状态信息)。
@@ -389,31 +388,24 @@ fn classification_re() -> &'static Regex {
 
 /// 解析分类器输出。
 pub fn parse_classification(raw: &str) -> QuestionClass {
-    let first = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let normalized: String = first.nfkc().collect();
-    let upper = normalized.to_uppercase();
-
-    if upper.contains("[[NO]]") {
-        return QuestionClass::NotQuestion;
-    }
-
-    match classification_re().captures(&normalized) {
-        Some(caps) => match caps.get(1).map(|m| m.as_str().to_uppercase()) {
-            Some(kind) => match kind.as_str() {
-                "CODE" => QuestionClass::Code,
-                "SINGLE" | "CHOICE" => QuestionClass::Single,
-                "BOOL" | "BOOLEAN" => QuestionClass::Boolean,
-                "MULTI" => QuestionClass::Unsupported,
+    let cleaned = strip_think(raw);
+    for line in cleaned.lines() {
+        let normalized: String = line.nfkc().collect();
+        let trimmed = normalized.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(caps) = classification_re().captures(trimmed) {
+            return match caps.get(1).map(|m| m.as_str().to_uppercase()).as_deref() {
+                Some("CODE") => QuestionClass::Code,
+                Some("SINGLE" | "CHOICE") => QuestionClass::Single,
+                Some("BOOL" | "BOOLEAN") => QuestionClass::Boolean,
+                Some("MULTI") => QuestionClass::Unsupported,
                 _ => QuestionClass::NotQuestion,
-            },
-            None => QuestionClass::NotQuestion,
-        },
-        None => QuestionClass::NotQuestion,
+            };
+        }
     }
+    QuestionClass::NotQuestion
 }
 
 fn think_closed_re() -> &'static Regex {
@@ -969,6 +961,27 @@ mod tests {
             ("［［ＹＥＳ：ＳＩＮＧＬＥ］］", QuestionClass::Single),
             ("废话", QuestionClass::NotQuestion),
             ("", QuestionClass::NotQuestion),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse_classification(raw), expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn parse_classification_handles_reasoning_decorations_and_multiline() {
+        let cases = [
+            (
+                "<think>先分析题型\n不是[[NO]]</think>\n[[YES:CODE]]",
+                QuestionClass::Code,
+            ),
+            ("<THINK>unclosed", QuestionClass::NotQuestion),
+            ("**`[[YES:SINGLE]]`**", QuestionClass::Single),
+            (
+                "分析如下：\n* `[[YES:BOOL]]` *\n补充说明",
+                QuestionClass::Boolean,
+            ),
+            ("推理说明：\n[[NO]]\n[[YES:CODE]]", QuestionClass::NotQuestion),
+            ("说明文字\n  [[YES:MULTI]]  ", QuestionClass::Unsupported),
         ];
         for (raw, expected) in cases {
             assert_eq!(parse_classification(raw), expected, "raw={raw}");
