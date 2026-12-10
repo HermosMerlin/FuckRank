@@ -175,21 +175,51 @@ impl Config {
 
     pub fn from_value(v: &Value) -> Config {
         let d = Config::default();
+        let raw_chance = get_f64(v, "long_pause_chance", d.long_pause_chance);
+        let long_pause_chance = if raw_chance.is_finite() {
+            raw_chance.clamp(0.0, 1.0)
+        } else {
+            d.long_pause_chance
+        };
+
+        let mut long_pause_min_ms = get_u64(v, "long_pause_min_ms", d.long_pause_min_ms);
+        let mut long_pause_max_ms = get_u64(v, "long_pause_max_ms", d.long_pause_max_ms);
+        if long_pause_min_ms > long_pause_max_ms {
+            std::mem::swap(&mut long_pause_min_ms, &mut long_pause_max_ms);
+        }
+        long_pause_max_ms = long_pause_max_ms.min(120_000);
+        long_pause_min_ms = long_pause_min_ms.min(long_pause_max_ms);
+
         Config {
-            api_key: get_str(v, "api_key", &d.api_key),
-            base_url: get_str(v, "base_url", &d.base_url),
-            model: get_str(v, "model", &d.model),
-            typing_delay_ms: get_u64(v, "typing_delay_ms", d.typing_delay_ms),
+            api_key: get_str(v, "api_key", &d.api_key).trim().to_string(),
+            base_url: get_str(v, "base_url", &d.base_url).trim().to_string(),
+            model: get_str(v, "model", &d.model).trim().to_string(),
+            typing_delay_ms: get_u64(v, "typing_delay_ms", d.typing_delay_ms).min(5000),
             typing_jitter: get_bool(v, "typing_jitter", d.typing_jitter),
-            typing_jitter_range_ms: get_u64(v, "typing_jitter_range_ms", d.typing_jitter_range_ms),
+            typing_jitter_range_ms: get_u64(
+                v,
+                "typing_jitter_range_ms",
+                d.typing_jitter_range_ms,
+            )
+            .min(5000),
             long_pause_enabled: get_bool(v, "long_pause_enabled", d.long_pause_enabled),
-            long_pause_chance: get_f64(v, "long_pause_chance", d.long_pause_chance),
-            long_pause_min_ms: get_u64(v, "long_pause_min_ms", d.long_pause_min_ms),
-            long_pause_max_ms: get_u64(v, "long_pause_max_ms", d.long_pause_max_ms),
-            output_mode: get_str(v, "output_mode", &d.output_mode),
+            long_pause_chance,
+            long_pause_min_ms,
+            long_pause_max_ms,
+            output_mode: normalize_enum(
+                "output_mode",
+                get_str(v, "output_mode", &d.output_mode),
+                &["optimized", "raw"],
+                &d.output_mode,
+            ),
             editor_auto_brace: get_bool(v, "editor_auto_brace", d.editor_auto_brace),
             answer_language: get_str(v, "answer_language", &d.answer_language),
-            typing_mode: get_str(v, "typing_mode", &d.typing_mode),
+            typing_mode: normalize_enum(
+                "typing_mode",
+                get_str(v, "typing_mode", &d.typing_mode),
+                &["manual", "auto"],
+                &d.typing_mode,
+            ),
             clipboard_watch_enabled: get_bool(
                 v,
                 "clipboard_watch_enabled",
@@ -199,8 +229,14 @@ impl Config {
                 v,
                 "clipboard_watch_interval_ms",
                 d.clipboard_watch_interval_ms,
+            )
+            .max(100),
+            health_check_mode: normalize_enum(
+                "health_check_mode",
+                get_str(v, "health_check_mode", &d.health_check_mode),
+                &["models", "passive"],
+                &d.health_check_mode,
             ),
-            health_check_mode: get_str(v, "health_check_mode", &d.health_check_mode),
         }
     }
 
@@ -222,6 +258,16 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn normalize_enum(key: &str, raw: String, allowed: &[&str], default: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if allowed.contains(&norm.as_str()) {
+        norm
+    } else {
+        log::warn!("配置项 {key} 值无效 ({raw:?})，已回退默认值 {default:?}");
+        default.to_string()
+    }
 }
 
 fn get_str(v: &Value, key: &str, default: &str) -> String {
@@ -406,6 +452,49 @@ mod tests {
         let _ = Config::load(&path);
         assert_eq!(before, fs::read_to_string(&path).unwrap());
         assert!(!dir.path().join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn from_value_validates_and_normalizes_fields() {
+        let v = json!({
+            "api_key": "  sk-trim  ",
+            "base_url": " https://api.example.com/v1 ",
+            "model": "  gpt-4o ",
+            "typing_mode": "  AUTO ",
+            "output_mode": "  RAW ",
+            "health_check_mode": " PASSIVE ",
+            "long_pause_chance": 2.5,
+            "long_pause_min_ms": 150000,
+            "long_pause_max_ms": 5000,
+            "typing_delay_ms": 99999,
+            "typing_jitter_range_ms": 8888,
+            "clipboard_watch_interval_ms": 10
+        });
+        let cfg = Config::from_value(&v);
+        assert_eq!(cfg.api_key, "sk-trim");
+        assert_eq!(cfg.base_url, "https://api.example.com/v1");
+        assert_eq!(cfg.model, "gpt-4o");
+        assert_eq!(cfg.typing_mode, "auto");
+        assert_eq!(cfg.output_mode, "raw");
+        assert_eq!(cfg.health_check_mode, "passive");
+        assert_eq!(cfg.long_pause_chance, 1.0);
+        assert_eq!(cfg.long_pause_min_ms, 5000);
+        assert_eq!(cfg.long_pause_max_ms, 120_000);
+        assert_eq!(cfg.typing_delay_ms, 5000);
+        assert_eq!(cfg.typing_jitter_range_ms, 5000);
+        assert_eq!(cfg.clipboard_watch_interval_ms, 100);
+
+        let invalid = json!({
+            "typing_mode": "bogus",
+            "output_mode": "fancy",
+            "health_check_mode": "unknown",
+            "long_pause_chance": -0.4
+        });
+        let cfg2 = Config::from_value(&invalid);
+        assert_eq!(cfg2.typing_mode, "manual");
+        assert_eq!(cfg2.output_mode, "optimized");
+        assert_eq!(cfg2.health_check_mode, "models");
+        assert_eq!(cfg2.long_pause_chance, 0.0);
     }
 
     #[test]
