@@ -239,8 +239,11 @@ impl Typer {
                     && rng.gen::<f64>() < self.config.long_pause_chance
                 {
                     // 长思考：随机 3–12 秒（模拟停下来想代码结构）
-                    let long_ms = rng
-                        .gen_range(self.config.long_pause_min_ms..=self.config.long_pause_max_ms);
+                    let (min_ms, max_ms) = normalized_pause_range(
+                        self.config.long_pause_min_ms,
+                        self.config.long_pause_max_ms,
+                    );
+                    let long_ms = rng.gen_range(min_ms..=max_ms);
                     delay = long_ms as f64 / 1000.0;
                     log::info!("长思考停顿 {:.1}s", delay);
                 } else {
@@ -261,6 +264,15 @@ impl Typer {
             }
         }
         true
+    }
+}
+
+/// 保证长停顿上下界合法；若配置倒置则自动交换，避免 `gen_range` panic。
+fn normalized_pause_range(min_ms: u64, max_ms: u64) -> (u64, u64) {
+    if min_ms > max_ms {
+        (max_ms, min_ms)
+    } else {
+        (min_ms, max_ms)
     }
 }
 
@@ -359,5 +371,15 @@ mod tests {
         let guard = LayoutGuard(Some(saved));
         drop(guard);
         restore_layout(saved);
+    }
+
+    #[test]
+    fn inverted_long_pause_range_is_normalized() {
+        assert_eq!(normalized_pause_range(12000, 3000), (3000, 12000));
+        assert_eq!(normalized_pause_range(3000, 12000), (3000, 12000));
+        assert_eq!(normalized_pause_range(5000, 5000), (5000, 5000));
+        let (min_ms, max_ms) = normalized_pause_range(12000, 3000);
+        let sample = rand::thread_rng().gen_range(min_ms..=max_ms);
+        assert!((3000..=12000).contains(&sample));
     }
 }
