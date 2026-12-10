@@ -160,7 +160,15 @@ impl Shared {
         };
 
         let this = Arc::clone(self);
-        std::thread::spawn(move || this.request_and_apply(epoch, text));
+        std::thread::spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.request_and_apply(epoch, text);
+            }))
+            .is_err()
+            {
+                this.fail_request(epoch, "内部错误：请求线程异常退出");
+            }
+        });
     }
 
     /// 新增：剪贴板监听触发的自动检查。
@@ -193,9 +201,21 @@ impl Shared {
         );
 
         let this = Arc::clone(self);
-        std::thread::spawn(move || match this.ai.classify(&text) {
+        std::thread::spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.run_auto_check(epoch, text);
+            }))
+            .is_err()
+            {
+                this.fail_request(epoch, "内部错误：请求线程异常退出");
+            }
+        });
+    }
+
+    fn run_auto_check(self: &Arc<Self>, epoch: u64, text: String) {
+        match self.ai.classify(&text) {
             Ok(class) if class.should_answer() => {
-                if this
+                if self
                     .with_epoch(epoch, || {
                         log::info!("题目判定为 {}，开始生成答案", class.name());
                     })
@@ -204,25 +224,25 @@ impl Shared {
                     log::info!("自动检查已被强制重置取消");
                     return;
                 }
-                this.request_and_apply(epoch, Some(text));
+                self.request_and_apply(epoch, Some(text));
             }
             Ok(class) => {
-                this.with_epoch(epoch, || {
+                self.with_epoch(epoch, || {
                     log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
-                    if this.sm.transition_from(State::Requesting, State::Ready) {
-                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                    if self.sm.transition_from(State::Requesting, State::Ready) {
+                        let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                     }
                 });
             }
             Err(e) => {
-                this.with_epoch(epoch, || {
+                self.with_epoch(epoch, || {
                     log::warn!("题目判定失败: {e}；回到就绪，可重新复制题目重试");
-                    if this.sm.transition_from(State::Requesting, State::Ready) {
-                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
+                    if self.sm.transition_from(State::Requesting, State::Ready) {
+                        let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                     }
                 });
             }
-        });
+        }
     }
 
     fn request_and_apply(self: &Arc<Self>, epoch: u64, text: Option<String>) {
@@ -369,43 +389,60 @@ impl Shared {
 
         let this = Arc::clone(self);
         std::thread::spawn(move || {
-            // 给输入法/焦点切换留出 2 秒缓冲，避免首字符丢失
-            log::info!("2 秒后开始输出...");
-            if !this.wait_before_typing(epoch, Duration::from_secs(2)) {
-                log::info!("输出已被强制重置取消");
-                return;
-            }
-
-            let text = { this.lock_ws().cached_answer.clone() };
-            if text.is_empty() {
-                log::warn!("缓存为空，无内容可输出");
-            } else {
-                let shared = Arc::clone(&this);
-                let finished = this.typer.type_text(&text, &|| {
-                    !shared.epoch_unchanged(epoch) || !shared.running.load(Ordering::SeqCst)
-                });
-                if !finished {
-                    log::info!("输出已中断，保持空闲");
-                }
-            }
-
-            let finished_cleanly = this
-                .with_epoch(epoch, || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.run_auto_type(epoch);
+            }))
+            .is_err()
+            {
+                log::error!("输出线程发生异常，恢复为空闲状态");
+                this.with_epoch(epoch, || {
                     this.clear_answers();
                     let _ = this.tray.send(TrayCmd::SetAnswer(None));
-                    if this.sm.transition_from(State::Typing, State::Ready) {
-                        let _ = this.tray.send(TrayCmd::SetState(State::Ready));
-                        log::info!("输出完成，系统就绪");
-                        true
-                    } else {
-                        false
+                    if this.sm.transition_from(State::Typing, State::Idle) {
+                        let _ = this.tray.send(TrayCmd::SetState(State::Idle));
                     }
-                })
-                .unwrap_or(false);
-            if finished_cleanly {
-                this.write_clipboard_marker("答案输出完成");
+                });
             }
         });
+    }
+
+    fn run_auto_type(self: &Arc<Self>, epoch: u64) {
+        // 给输入法/焦点切换留出 2 秒缓冲，避免首字符丢失
+        log::info!("2 秒后开始输出...");
+        if !self.wait_before_typing(epoch, Duration::from_secs(2)) {
+            log::info!("输出已被强制重置取消");
+            return;
+        }
+
+        let text = { self.lock_ws().cached_answer.clone() };
+        if text.is_empty() {
+            log::warn!("缓存为空，无内容可输出");
+        } else {
+            let shared = Arc::clone(self);
+            let finished = self.typer.type_text(&text, &|| {
+                !shared.epoch_unchanged(epoch) || !shared.running.load(Ordering::SeqCst)
+            });
+            if !finished {
+                log::info!("输出已中断，保持空闲");
+            }
+        }
+
+        let finished_cleanly = self
+            .with_epoch(epoch, || {
+                self.clear_answers();
+                let _ = self.tray.send(TrayCmd::SetAnswer(None));
+                if self.sm.transition_from(State::Typing, State::Ready) {
+                    let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                    log::info!("输出完成，系统就绪");
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if finished_cleanly {
+            self.write_clipboard_marker("答案输出完成");
+        }
     }
 
     /// 输出中再次按热键：终止模拟输出并回到空闲。
