@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub api_key: String,
     pub base_url: String,
@@ -36,6 +36,38 @@ pub struct Config {
     pub clipboard_watch_interval_ms: u64,
     /// 健康检查模式："models"（请求 /models）或 "passive"（跳过探活）。
     pub health_check_mode: String,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("Config")
+            .field("api_key", &masked_key)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("typing_delay_ms", &self.typing_delay_ms)
+            .field("typing_jitter", &self.typing_jitter)
+            .field("typing_jitter_range_ms", &self.typing_jitter_range_ms)
+            .field("long_pause_enabled", &self.long_pause_enabled)
+            .field("long_pause_chance", &self.long_pause_chance)
+            .field("long_pause_min_ms", &self.long_pause_min_ms)
+            .field("long_pause_max_ms", &self.long_pause_max_ms)
+            .field("output_mode", &self.output_mode)
+            .field("editor_auto_brace", &self.editor_auto_brace)
+            .field("answer_language", &self.answer_language)
+            .field("typing_mode", &self.typing_mode)
+            .field("clipboard_watch_enabled", &self.clipboard_watch_enabled)
+            .field(
+                "clipboard_watch_interval_ms",
+                &self.clipboard_watch_interval_ms,
+            )
+            .field("health_check_mode", &self.health_check_mode)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -495,6 +527,20 @@ mod tests {
         assert_eq!(cfg2.output_mode, "optimized");
         assert_eq!(cfg2.health_check_mode, "models");
         assert_eq!(cfg2.long_pause_chance, 0.0);
+    }
+
+    #[test]
+    fn debug_redacts_non_empty_api_key() {
+        let cfg = Config {
+            api_key: "sk-super-secret-value".to_string(),
+            ..Config::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-super-secret-value"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        let empty_cfg = Config::default();
+        assert!(!format!("{empty_cfg:?}").contains("[REDACTED]"));
     }
 
     #[test]
