@@ -552,7 +552,9 @@ fn is_non_code_marker_first_line(text: &str) -> bool {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    let upper = first.to_ascii_uppercase();
+    let normalized: String = first.nfkc().collect();
+    let trimmed = normalized.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+    let upper = trimmed.to_ascii_uppercase();
     upper.starts_with("[[") && !upper.starts_with("[[CODE]]")
 }
 
@@ -801,6 +803,17 @@ mod tests {
 
         let choice_marker = "[[CHOICE:A]]\n```text\nunused\n```";
         assert_eq!(sanitize(choice_marker), choice_marker);
+
+        for decorated in [
+            "`[[CHOICE:A]]`\n```c\nint x = 1;\n```",
+            "**[[choice:b]]**\n```c\nint x = 1;\n```",
+            "［［ＣＨＯＩＣＥ：Ａ］］\n```c\nint x = 1;\n```",
+        ] {
+            assert_eq!(sanitize(decorated), decorated, "decorated={decorated}");
+        }
+
+        let decorated_code_marker = "**[[code]]**\n```cpp\nint main() {}\n```";
+        assert_eq!(sanitize(decorated_code_marker), "int main() {}");
     }
 
     #[test]
