@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_A, VK_CONTROL, VK_ESCAPE, VK_G, VK_MENU, VK_Z,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_ESCAPE, VK_G, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -53,6 +54,8 @@ pub enum ManualHookAction {
     SuppressTerminate,
     /// 拦截 a–z 并输出下一个字符。
     SuppressNextChar,
+    /// 吞掉按键但不推进输出（如仅 Shift+a–z 或孤立的 keyup）。
+    Suppress,
     /// 放行。
     Pass,
 }
@@ -64,17 +67,27 @@ pub fn classify_manual_key(
     injected: bool,
     manual_mode: bool,
     state: State,
+    ctrl_or_alt_or_win: bool,
+    shift: bool,
 ) -> ManualHookAction {
-    if !manual_mode || !is_keydown || injected || state != State::Typing {
+    if !manual_mode || injected || state != State::Typing || ctrl_or_alt_or_win {
         return ManualHookAction::Pass;
     }
-    if vk == VK_ESCAPE.0 as u32 {
+    let is_escape = vk == VK_ESCAPE.0 as u32;
+    let is_az = (VK_A.0 as u32..=VK_Z.0 as u32).contains(&vk);
+    if !is_escape && !is_az {
+        return ManualHookAction::Pass;
+    }
+    if !is_keydown {
+        return ManualHookAction::Suppress;
+    }
+    if is_escape {
         return ManualHookAction::SuppressTerminate;
     }
-    if (VK_A.0 as u32..=VK_Z.0 as u32).contains(&vk) {
-        return ManualHookAction::SuppressNextChar;
+    if shift {
+        return ManualHookAction::Suppress;
     }
-    ManualHookAction::Pass
+    ManualHookAction::SuppressNextChar
 }
 
 /// 纯逻辑：Ctrl+Alt+G 是否触发。
@@ -93,6 +106,10 @@ fn is_physical_hotkey(
     !injected && is_keydown && is_hotkey(vk, ctrl_down, alt_down)
 }
 
+fn is_key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(ctx) = HOOK_CTX.get() {
@@ -102,20 +119,35 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
 
             if !injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
-                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let ctrl = is_key_down(VK_CONTROL);
+                let alt = is_key_down(VK_MENU);
                 if is_physical_hotkey(kb.vkCode, is_keydown, injected, ctrl, alt) {
                     ctx.trigger();
                     return LRESULT(1);
                 }
             }
 
+            let state = ctx.sm.state();
+            let (ctrl_or_alt_or_win, shift) = if ctx.manual_mode && state == State::Typing {
+                (
+                    is_key_down(VK_CONTROL)
+                        || is_key_down(VK_MENU)
+                        || is_key_down(VK_LWIN)
+                        || is_key_down(VK_RWIN),
+                    is_key_down(VK_SHIFT),
+                )
+            } else {
+                (false, false)
+            };
+
             let action = classify_manual_key(
                 kb.vkCode,
                 is_keydown,
                 injected,
                 ctx.manual_mode,
-                ctx.sm.state(),
+                state,
+                ctrl_or_alt_or_win,
+                shift,
             );
             match action {
                 ManualHookAction::SuppressTerminate => {
@@ -124,6 +156,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 ManualHookAction::SuppressNextChar => {
                     let _ = ctx.tx.send(WorkerTask::TypeNextChar);
+                    return LRESULT(1);
+                }
+                ManualHookAction::Suppress => {
                     return LRESULT(1);
                 }
                 ManualHookAction::Pass => {}
@@ -190,7 +225,7 @@ mod tests {
     fn manual_mode_suppresses_az() {
         for vk in [VK_A.0 as u32, 0x4D, VK_Z.0 as u32] {
             assert_eq!(
-                classify_manual_key(vk, true, false, true, State::Typing),
+                classify_manual_key(vk, true, false, true, State::Typing, false, false),
                 ManualHookAction::SuppressNextChar,
                 "vk={vk}"
             );
@@ -200,7 +235,15 @@ mod tests {
     #[test]
     fn manual_mode_suppresses_escape() {
         assert_eq!(
-            classify_manual_key(VK_ESCAPE.0 as u32, true, false, true, State::Typing),
+            classify_manual_key(
+                VK_ESCAPE.0 as u32,
+                true,
+                false,
+                true,
+                State::Typing,
+                false,
+                false
+            ),
             ManualHookAction::SuppressTerminate
         );
     }
@@ -209,7 +252,7 @@ mod tests {
     fn enter_and_other_keys_pass_through() {
         for vk in [0x0D, 0x08, 0x27] {
             assert_eq!(
-                classify_manual_key(vk, true, false, true, State::Typing),
+                classify_manual_key(vk, true, false, true, State::Typing, false, false),
                 ManualHookAction::Pass,
                 "vk={vk}"
             );
@@ -219,7 +262,15 @@ mod tests {
     #[test]
     fn injected_events_pass_through() {
         assert_eq!(
-            classify_manual_key(VK_A.0 as u32, true, true, true, State::Typing),
+            classify_manual_key(
+                VK_A.0 as u32,
+                true,
+                true,
+                true,
+                State::Typing,
+                false,
+                false
+            ),
             ManualHookAction::Pass
         );
     }
@@ -227,7 +278,15 @@ mod tests {
     #[test]
     fn auto_mode_never_suppresses() {
         assert_eq!(
-            classify_manual_key(VK_A.0 as u32, true, false, false, State::Typing),
+            classify_manual_key(
+                VK_A.0 as u32,
+                true,
+                false,
+                false,
+                State::Typing,
+                false,
+                false
+            ),
             ManualHookAction::Pass
         );
     }
@@ -236,7 +295,7 @@ mod tests {
     fn non_typing_state_never_suppresses() {
         for state in [State::Idle, State::Requesting, State::Ready, State::Error] {
             assert_eq!(
-                classify_manual_key(VK_A.0 as u32, true, false, true, state),
+                classify_manual_key(VK_A.0 as u32, true, false, true, state, false, false),
                 ManualHookAction::Pass,
                 "state={}",
                 state.name()
@@ -245,9 +304,76 @@ mod tests {
     }
 
     #[test]
-    fn keyup_passes_through() {
+    fn keyup_suppresses_az_and_escape_without_advancing() {
+        for vk in [VK_A.0 as u32, VK_G.0 as u32, VK_Z.0 as u32, VK_ESCAPE.0 as u32] {
+            assert_eq!(
+                classify_manual_key(vk, false, false, true, State::Typing, false, false),
+                ManualHookAction::Suppress,
+                "vk={vk}"
+            );
+            assert_eq!(
+                classify_manual_key(vk, false, false, true, State::Typing, false, true),
+                ManualHookAction::Suppress,
+                "shift vk={vk}"
+            );
+        }
+        // 非 a-z/ESC 的 keyup（如 Enter）照常放行
         assert_eq!(
-            classify_manual_key(VK_A.0 as u32, false, false, true, State::Typing),
+            classify_manual_key(0x0D, false, false, true, State::Typing, false, false),
+            ManualHookAction::Pass
+        );
+        // 带 Ctrl/Alt/Win 的组合键 keyup 也放行，保证与 keydown 配对
+        assert_eq!(
+            classify_manual_key(VK_A.0 as u32, false, false, true, State::Typing, true, false),
+            ManualHookAction::Pass
+        );
+    }
+
+    #[test]
+    fn modifier_shortcuts_pass_through() {
+        for vk in [VK_A.0 as u32, 0x43, VK_Z.0 as u32, VK_ESCAPE.0 as u32] {
+            assert_eq!(
+                classify_manual_key(vk, true, false, true, State::Typing, true, false),
+                ManualHookAction::Pass,
+                "vk={vk}"
+            );
+            assert_eq!(
+                classify_manual_key(vk, true, false, true, State::Typing, true, true),
+                ManualHookAction::Pass,
+                "ctrl+shift vk={vk}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_only_az_is_suppressed_without_typing() {
+        for vk in [VK_A.0 as u32, 0x4D, VK_Z.0 as u32] {
+            assert_eq!(
+                classify_manual_key(vk, true, false, true, State::Typing, false, true),
+                ManualHookAction::Suppress,
+                "vk={vk}"
+            );
+        }
+        // 仅按 Shift+ESC 仍应终止手动输出
+        assert_eq!(
+            classify_manual_key(
+                VK_ESCAPE.0 as u32,
+                true,
+                false,
+                true,
+                State::Typing,
+                false,
+                true
+            ),
+            ManualHookAction::SuppressTerminate
+        );
+    }
+
+    #[test]
+    fn hotkey_g_never_becomes_suppress_next_char() {
+        assert!(is_physical_hotkey(VK_G.0 as u32, true, false, true, true));
+        assert_eq!(
+            classify_manual_key(VK_G.0 as u32, true, false, true, State::Typing, true, false),
             ManualHookAction::Pass
         );
     }
