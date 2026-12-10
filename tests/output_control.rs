@@ -37,6 +37,10 @@ type Fixture = (
 );
 
 fn start_worker() -> Fixture {
+    start_worker_with(Arc::new(PanicHttp), "auto")
+}
+
+fn start_worker_with(http: Arc<dyn HttpClient>, typing_mode: &str) -> Fixture {
     let sm = Arc::new(StateMachine::new());
     assert!(sm.transition(State::Ready));
 
@@ -44,9 +48,10 @@ fn start_worker() -> Fixture {
     let config = Config {
         // 测试不碰真实剪贴板：标记写入只在监听开启时发生。
         clipboard_watch_enabled: false,
+        typing_mode: typing_mode.to_string(),
         ..Config::default()
     };
-    let ai = Arc::new(AIClient::with_http(config.clone(), Arc::new(PanicHttp), 0));
+    let ai = Arc::new(AIClient::with_http(config.clone(), http, 0));
     let shared = Arc::new(Shared::new(
         config,
         sm.clone(),
@@ -134,6 +139,99 @@ fn marker_is_never_sent_to_the_model() {
     assert!(saw_requesting, "应进入 REQUESTING");
     assert_eq!(sm.state(), State::Ready);
     assert!(shared.cached_answer().is_empty());
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
+}
+
+struct BlockingHttp {
+    started_tx: crossbeam_channel::Sender<()>,
+    release_rx: crossbeam_channel::Receiver<()>,
+    finished_tx: crossbeam_channel::Sender<()>,
+}
+
+impl HttpClient for BlockingHttp {
+    fn request(
+        &self,
+        _method: &str,
+        _url: &str,
+        _headers: &[(String, String)],
+        _body: Option<&str>,
+        _connect_timeout_secs: u64,
+        _read_timeout_secs: u64,
+    ) -> Result<HttpResponse, HttpError> {
+        let _ = self.started_tx.send(());
+        let _ = self.release_rx.recv_timeout(Duration::from_secs(5));
+        let body = serde_json::json!({
+            "choices": [{"message": {"content": "int main() { return 0; }"}}]
+        })
+        .to_string();
+        let _ = self.finished_tx.send(());
+        Ok(HttpResponse {
+            status: 200,
+            body,
+            retry_after: None,
+        })
+    }
+}
+
+#[test]
+fn force_reset_invalidates_in_flight_request() {
+    let (started_tx, started_rx) = unbounded::<()>();
+    let (release_tx, release_rx) = unbounded::<()>();
+    let (finished_tx, finished_rx) = unbounded::<()>();
+    let http = Arc::new(BlockingHttp {
+        started_tx,
+        release_rx,
+        finished_tx,
+    });
+    let (shared, sm, tx, tray_rx, handle) = start_worker_with(http, "manual");
+
+    tx.send(WorkerTask::Request(Some(
+        "写一个输出 hello 的程序".to_string(),
+    )))
+    .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("请求线程应进入 HttpClient::request");
+    assert_eq!(sm.state(), State::Requesting);
+
+    tx.send(WorkerTask::ForceReset).unwrap();
+    wait_for_state(&sm, State::Idle);
+    // 排空 ForceReset 之前的托盘命令，后续不应再收到旧请求的任何状态或答案推送。
+    while tray_rx.try_recv().is_ok() {}
+
+    release_tx.send(()).unwrap();
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HTTP 请求应顺利返回");
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert_eq!(sm.state(), State::Idle, "强制重置后旧请求不应改写状态");
+    assert!(
+        shared.cached_answer().is_empty(),
+        "强制重置后旧请求结果不应写入缓存"
+    );
+    assert!(shared.answer().is_none(), "强制重置后不应残留带类型答案");
+    assert!(
+        tray_rx.try_recv().is_err(),
+        "作废的在途请求不应发送后续托盘命令"
+    );
+
+    tx.send(WorkerTask::Quit).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn start_manual_with_empty_cache_stays_ready() {
+    let (shared, sm, tx, tray_rx, handle) = start_worker_with(Arc::new(PanicHttp), "manual");
+
+    assert_eq!(sm.state(), State::Ready);
+    assert!(shared.cached_answer().is_empty());
+
+    shared.start_manual(0);
+    assert_eq!(sm.state(), State::Ready, "空缓存时不应进入 Typing");
+    assert!(tray_rx.try_recv().is_err(), "空缓存时不应发送托盘状态切换");
 
     tx.send(WorkerTask::Quit).unwrap();
     handle.join().unwrap();
