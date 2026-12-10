@@ -110,62 +110,75 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        if let Some(ctx) = HOOK_CTX.get() {
-            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let message = wparam.0 as u32;
-            let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
+unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if code < 0 || lparam.0 == 0 {
+        return None;
+    }
+    let ctx = HOOK_CTX.get()?;
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    let message = wparam.0 as u32;
+    let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
 
-            if !injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
-                let ctrl = is_key_down(VK_CONTROL);
-                let alt = is_key_down(VK_MENU);
-                if is_physical_hotkey(kb.vkCode, is_keydown, injected, ctrl, alt) {
-                    ctx.trigger();
-                    return LRESULT(1);
-                }
-            }
-
-            let state = ctx.sm.state();
-            let (ctrl_or_alt_or_win, shift) = if ctx.manual_mode && state == State::Typing {
-                (
-                    is_key_down(VK_CONTROL)
-                        || is_key_down(VK_MENU)
-                        || is_key_down(VK_LWIN)
-                        || is_key_down(VK_RWIN),
-                    is_key_down(VK_SHIFT),
-                )
-            } else {
-                (false, false)
-            };
-
-            let action = classify_manual_key(
-                kb.vkCode,
-                is_keydown,
-                injected,
-                ctx.manual_mode,
-                state,
-                ctrl_or_alt_or_win,
-                shift,
-            );
-            match action {
-                ManualHookAction::SuppressTerminate => {
-                    let _ = ctx.tx.send(WorkerTask::TerminateManual);
-                    return LRESULT(1);
-                }
-                ManualHookAction::SuppressNextChar => {
-                    let _ = ctx.tx.send(WorkerTask::TypeNextChar);
-                    return LRESULT(1);
-                }
-                ManualHookAction::Suppress => {
-                    return LRESULT(1);
-                }
-                ManualHookAction::Pass => {}
-            }
+    if !injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
+        let ctrl = is_key_down(VK_CONTROL);
+        let alt = is_key_down(VK_MENU);
+        if is_physical_hotkey(kb.vkCode, is_keydown, injected, ctrl, alt) {
+            ctx.trigger();
+            return Some(LRESULT(1));
         }
     }
-    CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam)
+
+    let state = ctx.sm.state();
+    let (ctrl_or_alt_or_win, shift) = if ctx.manual_mode && state == State::Typing {
+        (
+            is_key_down(VK_CONTROL)
+                || is_key_down(VK_MENU)
+                || is_key_down(VK_LWIN)
+                || is_key_down(VK_RWIN),
+            is_key_down(VK_SHIFT),
+        )
+    } else {
+        (false, false)
+    };
+
+    let action = classify_manual_key(
+        kb.vkCode,
+        is_keydown,
+        injected,
+        ctx.manual_mode,
+        state,
+        ctrl_or_alt_or_win,
+        shift,
+    );
+    match action {
+        ManualHookAction::SuppressTerminate => {
+            let _ = ctx.tx.send(WorkerTask::TerminateManual);
+            Some(LRESULT(1))
+        }
+        ManualHookAction::SuppressNextChar => {
+            let _ = ctx.tx.send(WorkerTask::TypeNextChar);
+            Some(LRESULT(1))
+        }
+        ManualHookAction::Suppress => Some(LRESULT(1)),
+        ManualHookAction::Pass => None,
+    }
+}
+
+unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let handled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hook_proc_inner(code, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            log::error!("键盘钩子回调发生 panic，已回退放行");
+            None
+        }
+    };
+    match handled {
+        Some(res) => res,
+        None => CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam),
+    }
 }
 
 /// 安装钩子并进入消息循环，阻塞直到收到 WM_QUIT。
