@@ -223,12 +223,7 @@ impl AIClient {
         if choices.is_empty() {
             return Err("AI 返回空 choices".to_string());
         }
-        let content = choices[0]
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let content = message_text(&choices[0]);
 
         if self.config.output_mode == "raw" {
             Ok(extract_raw_answer(&content))
@@ -257,12 +252,8 @@ impl AIClient {
         if choices.is_empty() {
             return Err("题目分类返回空 choices".to_string());
         }
-        let content = choices[0]
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cleaned = strip_think(content);
+        let content = message_text(&choices[0]);
+        let cleaned = strip_think(&content);
         Ok(parse_classification(&cleaned))
     }
 
@@ -354,6 +345,25 @@ pub fn build_system_content(config: &Config) -> String {
     ));
     system_content.push_str(ANSWER_PROTOCOL);
     system_content
+}
+
+fn message_text(choice: &Value) -> String {
+    let Some(content) = choice.get("message").and_then(|m| m.get("content")) else {
+        return String::new();
+    };
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
 }
 
 fn build_chat_payload(config: &Config, question: &str, system: &str, temperature: f64) -> Value {
@@ -833,6 +843,56 @@ mod tests {
         let client = AIClient::with_http(config(), http, 0);
         let err = client.ask("hello").unwrap_err();
         assert!(err.contains("空 choices"), "err={err}");
+    }
+
+    #[test]
+    fn message_text_handles_array_null_and_ignores_reasoning() {
+        let array_resp = json!({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "[[NO]] 不应被读取",
+                    "content": [
+                        {"type": "text", "text": "int main() "},
+                        {"type": "image_url", "url": "ignored"},
+                        {"type": "text", "text": "{ return 0; }"}
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let null_resp = json!({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "[[YES:CODE]]",
+                    "content": null
+                }
+            }]
+        })
+        .to_string();
+        let classify_array = json!({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "思考内容",
+                    "content": [
+                        {"type": "text", "text": "[[YES:"},
+                        {"type": "text", "text": "CODE]]"}
+                    ]
+                }
+            }]
+        })
+        .to_string();
+
+        let http = FakeHttp::new(vec![
+            ok_json(&array_resp),
+            ok_json(&null_resp),
+            ok_json(&classify_array),
+            ok_json(&null_resp),
+        ]);
+        let client = AIClient::with_http(config(), http, 0);
+        assert_eq!(client.ask("q").unwrap(), "int main() { return 0; }");
+        assert_eq!(client.ask("q").unwrap(), "");
+        assert_eq!(client.classify("q").unwrap(), QuestionClass::Code);
+        assert_eq!(client.classify("q").unwrap(), QuestionClass::NotQuestion);
     }
 
     #[test]
