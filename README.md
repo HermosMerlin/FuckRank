@@ -7,7 +7,7 @@ Windows 托盘工具：把剪贴板里的题目发给任意 OpenAI 兼容的 Cha
 - 全局热键 `Ctrl+Alt+G`：请求答案 / 终止输出。
 - 代码题答案自动模拟键盘输入；单选题、判断题只在托盘图标上显示答案。
 - 可选的剪贴板监听：定时检查剪贴板，自动判断是不是题目并生成答案。
-- 兼容 OpenAI Chat Completions（`/chat/completions`），健康检查使用 `/models`。
+- 兼容 OpenAI Chat Completions（`/chat/completions`），健康检查支持 `/models` 探活或 `passive` 跳过。
 - 输出语言可配置（`answer_language`，默认 `C++`）。
 - 可调打字延迟、抖动、长停顿、缩进模式和编辑器自动补全大括号处理。
 - 强制重置会立即作废在途请求和输出。
@@ -30,7 +30,7 @@ cargo build --release
 
 ## 配置
 
-程序读取当前工作目录下的 `config.json`。文件不存在时会在首次启动自动生成；填好 `api_key` 后重启生效。`config.json` 已加入 `.gitignore`，不要提交。
+程序读取当前工作目录下的 `config.json`。文件不存在或为空白时会在首次启动自动生成模板；填好 `api_key` 后重启生效。若配置文件读取失败或 JSON 损坏，程序不会覆盖原文件，而是记录错误日志并回退默认配置。`config.json` 已加入 `.gitignore`，不要提交。
 
 ```json
 {
@@ -61,7 +61,7 @@ cargo build --release
 | `editor_auto_brace` | `true` | 输入 `{` 后删除编辑器自动补全的 `}` |
 | `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
 | `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
-| `health_check_mode` | `"models"` | `models` 请求 `/models` 探活；`passive` 跳过探活 |
+| `health_check_mode` | `"models"` | `models` 请求 `/models` 探活（不支持的网关可改用 `passive`）；`passive` 仅校验必填配置并跳过探活 |
 
 ## 使用
 
@@ -69,6 +69,8 @@ cargo build --release
 run.bat            :: 前台运行，直接看日志
 start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
 ```
+
+程序启用单实例互斥限制：同一时刻只允许运行一个实例；若后台已有实例运行，再次启动会提示并退出，避免重复注册钩子或互相覆盖剪贴板。
 
 热键行为：
 
@@ -123,10 +125,11 @@ cargo clippy --all-targets
 
 ## 实现要点
 
+- 单实例互斥：启动时创建命名互斥锁，阻止多实例同时注册钩子。
 - 主线程：`WH_KEYBOARD_LL` 钩子 + Windows 消息循环。
 - 托盘线程：图标与菜单消息泵。
 - Worker 线程：channel 收任务；HTTP 请求和自动输出各自起临时线程。
-- 健康检测线程：IDLE / ERROR 时请求 `/models`，成功后把状态拉回 READY。
+- 健康检测线程：IDLE / ERROR 时按 `health_check_mode` 执行探活（`models` 请求 `/models`，`passive` 跳过探活），成功后把状态拉回 READY。
 - 剪贴板监听线程：轮询、分类、投递任务。
 - `AtomicU64` epoch 用于强制重置时作废在途请求和输出。
 - 换行通过 `VK_RETURN` 发送；`KEYEVENTF_UNICODE` 的 `\n` 在多数编辑器里不会换行。
