@@ -61,6 +61,7 @@ cargo build --release
 | `editor_auto_brace` | `true` | 输入 `{` 后删除编辑器自动补全的 `}` |
 | `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
 | `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
+| `health_check_mode` | `"models"` | `models` 请求 `/models` 探活；`passive` 跳过探活 |
 
 ## 使用
 

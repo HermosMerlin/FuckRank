@@ -33,6 +33,8 @@ pub struct Config {
     pub clipboard_watch_enabled: bool,
     /// 新增：剪贴板监听轮询间隔（毫秒）。
     pub clipboard_watch_interval_ms: u64,
+    /// 健康检查模式："models"（请求 /models）或 "passive"（跳过探活）。
+    pub health_check_mode: String,
 }
 
 impl Default for Config {
@@ -54,6 +56,7 @@ impl Default for Config {
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
+            health_check_mode: "models".to_string(),
         }
     }
 }
@@ -78,6 +81,7 @@ impl Config {
             "typing_mode": "manual",
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
+            "health_check_mode": "models",
         })
     }
 
@@ -125,6 +129,7 @@ impl Config {
                 "answer_language",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
+                "health_check_mode",
             ] {
                 if !map.contains_key(key) {
                     if let Some(value) = template.get(key) {
@@ -182,6 +187,7 @@ impl Config {
                 "clipboard_watch_interval_ms",
                 d.clipboard_watch_interval_ms,
             ),
+            health_check_mode: get_str(v, "health_check_mode", &d.health_check_mode),
         }
     }
 
@@ -235,6 +241,7 @@ mod tests {
         assert_eq!(cfg.answer_language, "C++");
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
+        assert_eq!(cfg.health_check_mode, "models");
     }
 
     #[test]
@@ -253,7 +260,8 @@ mod tests {
                 "typing_jitter": false,
                 "typing_jitter_range_ms": 10,
                 "clipboard_watch_enabled": true,
-                "clipboard_watch_interval_ms": 800
+                "clipboard_watch_interval_ms": 800,
+                "health_check_mode": "passive"
             }"#,
         );
         let cfg = Config::load(&path);
@@ -265,6 +273,7 @@ mod tests {
         assert_eq!(cfg.typing_delay_ms, 50);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 800);
+        assert_eq!(cfg.health_check_mode, "passive");
     }
 
     #[test]
@@ -304,6 +313,7 @@ mod tests {
             "answer_language",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
+            "health_check_mode",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -351,6 +361,8 @@ mod tests {
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
+        assert_eq!(data["health_check_mode"], "models");
+        assert_eq!(cfg.health_check_mode, "models");
 
         // 再次读取不应改动文件（幂等）
         let before = fs::read_to_string(&path).unwrap();

@@ -268,6 +268,27 @@ impl AIClient {
 
     /// 启动时检查 API 可用性。返回 (是否可用, 状态信息)。
     pub fn health_check(&self) -> (bool, String) {
+        let mut missing = Vec::new();
+        if self.base_url.trim().is_empty() {
+            missing.push("base_url");
+        }
+        if self.config.api_key.trim().is_empty() {
+            missing.push("api_key");
+        }
+        if self.config.model.trim().is_empty() {
+            missing.push("model");
+        }
+        if !missing.is_empty() {
+            return (false, format!("配置缺少 {}", missing.join("、")));
+        }
+
+        if self.config.health_check_mode == "passive" {
+            return (
+                true,
+                "已跳过 /models 探活（health_check_mode=passive）".to_string(),
+            );
+        }
+
         let url = format!("{}/models", self.base_url);
         let headers = vec![(
             "Authorization".to_string(),
@@ -276,6 +297,13 @@ impl AIClient {
         match self.http.request("GET", &url, &headers, None, 5, 10) {
             Ok(resp) if resp.status == 200 => (true, "API 连接正常".to_string()),
             Ok(resp) if resp.status == 401 => (false, "API Key 无效或已过期".to_string()),
+            Ok(resp) if resp.status == 404 || resp.status == 405 => (
+                false,
+                format!(
+                    "API /models 返回状态码 {}，可在 config.json 中将 health_check_mode 设为 \"passive\" 以跳过探活",
+                    resp.status
+                ),
+            ),
             Ok(resp) => (false, format!("API 返回状态码 {}", resp.status)),
             Err(HttpError::Connection(_)) => (
                 false,
@@ -699,6 +727,7 @@ mod tests {
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: false,
             clipboard_watch_interval_ms: 1500,
+            health_check_mode: "models".to_string(),
         }
     }
 
@@ -1123,6 +1152,45 @@ mod tests {
         let (ok, msg) = client.health_check();
         assert!(!ok);
         assert!(msg.contains("无法连接到 API 服务器"), "msg={msg}");
+    }
+
+    #[test]
+    fn health_check_validates_config_supports_passive_and_hints_on_404_405() {
+        let mut missing_cfg = config();
+        missing_cfg.api_key.clear();
+        missing_cfg.model.clear();
+        let http = FakeHttp::new(vec![]);
+        let client = AIClient::with_http(missing_cfg, http.clone(), 0);
+        let (ok, msg) = client.health_check();
+        assert!(!ok);
+        assert!(msg.contains("配置缺少"), "msg={msg}");
+        assert!(msg.contains("api_key") && msg.contains("model"), "msg={msg}");
+        assert!(http.calls.lock().unwrap().is_empty());
+
+        let mut passive_cfg = config();
+        passive_cfg.health_check_mode = "passive".to_string();
+        let http = FakeHttp::new(vec![]);
+        let client = AIClient::with_http(passive_cfg, http.clone(), 0);
+        assert_eq!(
+            client.health_check(),
+            (
+                true,
+                "已跳过 /models 探活（health_check_mode=passive）".to_string()
+            )
+        );
+        assert!(http.calls.lock().unwrap().is_empty());
+
+        for status in [404u16, 405u16] {
+            let http = FakeHttp::new(vec![Ok(HttpResponse {
+                status,
+                body: String::new(),
+                retry_after: None,
+            })]);
+            let client = AIClient::with_http(config(), http, 0);
+            let (ok, msg) = client.health_check();
+            assert!(!ok);
+            assert!(msg.contains("passive"), "status={status}, msg={msg}");
+        }
     }
 
     #[test]
