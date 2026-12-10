@@ -11,7 +11,7 @@ use crate::clipboard::safe_paste;
 use crate::config::Config;
 use crate::state::{State, StateMachine};
 use crate::tasks::{TrayCmd, WorkerTask};
-use crate::typer::{prepare_output_text, Typer};
+use crate::typer::{prepare_output_text, restore_layout, switch_to_english_layout, SavedLayout, Typer};
 use crossbeam_channel::{Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,16 @@ struct WorkerState {
     manual_chars: Vec<char>,
     manual_idx: usize,
     manual_active: bool,
+    manual_layout: Option<SavedLayout>,
+}
+
+fn clear_all_ws(ws: &mut WorkerState) -> Option<SavedLayout> {
+    ws.cached_answer.clear();
+    ws.answer = None;
+    ws.manual_chars.clear();
+    ws.manual_idx = 0;
+    ws.manual_active = false;
+    ws.manual_layout.take()
 }
 
 pub struct Shared {
@@ -451,21 +461,22 @@ impl Shared {
     /// 与托盘「强制重置」不同，这里只终止本次输出；回到 IDLE 后由健康检测
     /// 线程重新拉回 READY，因此不会破坏「健康检测成功后常驻」的设计。
     pub fn abort_typing(&self) {
-        let transitioned = {
+        let (transitioned, saved_layout) = {
             let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
 
             // 先作废在途输出：type_text 的 cancel 闭包会尽快停止发送按键。
             self.epoch.fetch_add(1, Ordering::SeqCst);
 
-            // 手动输出模式没有后台线程，直接清空进度即可。
-            {
+            // 手动输出模式没有后台线程，直接清空进度并取出保存的键盘布局。
+            let saved_layout = {
                 let mut ws = self.lock_ws();
                 ws.manual_chars.clear();
                 ws.manual_idx = 0;
                 ws.manual_active = false;
-            }
+                ws.manual_layout.take()
+            };
 
-            if !self.sm.transition_from(State::Typing, State::Idle) {
+            let transitioned = if !self.sm.transition_from(State::Typing, State::Idle) {
                 // 输出刚好自然结束，状态已回到 READY：不要覆盖刚完成的答案。
                 log::info!("收到终止请求时输出已结束，忽略");
                 false
@@ -475,8 +486,12 @@ impl Shared {
                 let _ = self.tray.send(TrayCmd::SetState(State::Idle));
                 log::info!("输出已终止，回到空闲");
                 true
-            }
+            };
+            (transitioned, saved_layout)
         };
+        if let Some(saved) = saved_layout {
+            restore_layout(saved);
+        }
         if transitioned {
             self.write_clipboard_marker("终止输出");
         }
@@ -494,12 +509,17 @@ impl Shared {
                 return;
             }
             let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+            let saved_layout = switch_to_english_layout();
             let chars: Vec<char> = text.chars().collect();
-            {
+            let prev_layout = {
                 let mut ws = self.lock_ws();
                 ws.manual_chars = chars;
                 ws.manual_idx = 0;
                 ws.manual_active = true;
+                std::mem::replace(&mut ws.manual_layout, saved_layout)
+            };
+            if let Some(prev) = prev_layout {
+                restore_layout(prev);
             }
             log::info!("进入手动输出模式，按 a-z 逐字输出，ESC 终止");
         });
@@ -520,7 +540,11 @@ impl Shared {
         match next {
             None => self.terminate_manual(),
             Some(ch) => {
-                self.typer.type_char(ch);
+                if !self.typer.type_char(ch) {
+                    log::error!("手动输出按键注入失败，目标窗口可能以管理员权限运行或处于安全桌面");
+                    self.terminate_manual();
+                    return;
+                }
                 let done = {
                     let ws = self.lock_ws();
                     ws.manual_idx >= ws.manual_chars.len()
@@ -533,67 +557,67 @@ impl Shared {
     }
 
     pub fn terminate_manual(&self) {
-        let transitioned = {
+        let (transitioned, saved_layout) = {
             let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            {
+            let saved_layout = {
                 let mut ws = self.lock_ws();
                 if !ws.manual_active {
                     return;
                 }
-                ws.manual_active = false;
-                ws.manual_chars.clear();
-                ws.manual_idx = 0;
-                ws.cached_answer.clear();
-                ws.answer = None;
-            }
+                clear_all_ws(&mut ws)
+            };
             let _ = self.tray.send(TrayCmd::SetAnswer(None));
-            if self.sm.transition_from(State::Typing, State::Ready) {
+            let transitioned = if self.sm.transition_from(State::Typing, State::Ready) {
                 let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                 log::info!("手动输出完成");
                 true
             } else {
                 false
-            }
+            };
+            (transitioned, saved_layout)
         };
+        if let Some(saved) = saved_layout {
+            restore_layout(saved);
+        }
         if transitioned {
             self.write_clipboard_marker("手动输出完成");
         }
     }
 
     pub fn force_reset(&self) {
-        {
+        let saved_layout = {
             let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
             self.epoch.fetch_add(1, Ordering::SeqCst);
-            {
+            let saved_layout = {
                 let mut ws = self.lock_ws();
-                ws.cached_answer.clear();
-                ws.answer = None;
-                ws.manual_chars.clear();
-                ws.manual_idx = 0;
-                ws.manual_active = false;
-            }
+                clear_all_ws(&mut ws)
+            };
             let _ = self.tray.send(TrayCmd::SetAnswer(None));
             self.sm.force_reset();
             let _ = self.tray.send(TrayCmd::SetState(State::Idle));
+            saved_layout
+        };
+        if let Some(saved) = saved_layout {
+            restore_layout(saved);
         }
         self.write_clipboard_marker("强制重置为空闲");
     }
 
     /// 退出：停止所有后台循环，并让主线程的消息循环退出。
     pub fn shutdown(&self) {
-        {
+        let saved_layout = {
             let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
             self.running.store(false, Ordering::SeqCst);
             self.epoch.fetch_add(1, Ordering::SeqCst);
-            {
+            let saved_layout = {
                 let mut ws = self.lock_ws();
-                ws.cached_answer.clear();
-                ws.answer = None;
-                ws.manual_chars.clear();
-                ws.manual_idx = 0;
-                ws.manual_active = false;
-            }
+                clear_all_ws(&mut ws)
+            };
             self.sm.force_reset();
+            saved_layout
+        };
+        if let Some(saved) = saved_layout {
+            restore_layout(saved);
         }
         let _ = self.tray.send(TrayCmd::Stop);
         let tid = self.main_tid.load(Ordering::SeqCst);
