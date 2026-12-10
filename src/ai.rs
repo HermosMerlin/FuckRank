@@ -495,11 +495,10 @@ pub fn sanitize(text: &str) -> String {
         }
     }
 
-    // 3. 大括号平衡检查：从末尾逐个去掉导致不平衡的孤立 "}"
+    // 3. 大括号平衡检查：跳过字符串、字符字面量与注释后，从末尾逐个去掉孤立 "}"
     while lines.last().map(|line| line.trim() == "}").unwrap_or(false) {
         let joined = lines.join("\n");
-        let open = joined.matches('{').count();
-        let close = joined.matches('}').count();
+        let (open, close) = count_code_braces(&joined);
         if close > open {
             lines.pop();
         } else {
@@ -508,6 +507,93 @@ pub fn sanitize(text: &str) -> String {
     }
 
     lines.join("\n")
+}
+
+/// 统计代码中的 `{` 和 `}` 数量，跳过字符串、字符字面量与注释。
+fn count_code_braces(text: &str) -> (usize, usize) {
+    #[derive(Clone, Copy)]
+    enum ScanState {
+        Code,
+        SingleQuote,
+        DoubleQuote,
+        LineComment,
+        BlockComment,
+    }
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut open = 0usize;
+    let mut close = 0usize;
+    let mut state = ScanState::Code;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            ScanState::Code => match b {
+                b'"' => {
+                    state = ScanState::DoubleQuote;
+                    i += 1;
+                }
+                b'\'' => {
+                    state = ScanState::SingleQuote;
+                    i += 1;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    state = ScanState::LineComment;
+                    i += 2;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    state = ScanState::BlockComment;
+                    i += 2;
+                }
+                b'{' => {
+                    open += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    close += 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            ScanState::DoubleQuote => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    if b == b'"' {
+                        state = ScanState::Code;
+                    }
+                    i += 1;
+                }
+            }
+            ScanState::SingleQuote => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    if b == b'\'' {
+                        state = ScanState::Code;
+                    }
+                    i += 1;
+                }
+            }
+            ScanState::LineComment => {
+                if b == b'\n' {
+                    state = ScanState::Code;
+                }
+                i += 1;
+            }
+            ScanState::BlockComment => {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = ScanState::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    (open, close)
 }
 
 #[cfg(test)]
@@ -645,6 +731,25 @@ mod tests {
         let lines: Vec<_> = result.lines().collect();
         assert_eq!(lines.last().unwrap().trim(), "}");
         assert_eq!(lines[lines.len() - 2].trim(), "return 0;");
+    }
+
+    #[test]
+    fn sanitize_ignores_braces_in_literals_and_comments() {
+        let raw = concat!(
+            "int f(char c) {\n",
+            "    if (c == '}' || c == '\\'') {\n",
+            "        const char *s = \"}\\\"\";\n",
+            "        // }\n",
+            "        /* } } */\n",
+            "        return 1;\n",
+            "    }\n",
+            "    return 0;\n",
+            "}"
+        );
+        assert_eq!(sanitize(raw), raw);
+
+        let with_extra = format!("{raw}\n}}");
+        assert_eq!(sanitize(&with_extra), raw);
     }
 
     #[test]
