@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const EN_US_LAYOUT: isize = 0x0409_0409;
+/// 本程序注入键盘事件时附加的 `dwExtraInfo` 标记（"FRK1"），用于钩子区分自身注入与外部虚拟键输入。
+pub const SELF_INJECTED_EXTRA_INFO: usize = 0x4652_4B31;
 
 /// 已保存的前台窗口及其原键盘布局句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,7 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
             wScan: scan,
             dwFlags: flags,
             time: 0,
-            dwExtraInfo: 0,
+            dwExtraInfo: SELF_INJECTED_EXTRA_INFO,
         },
     };
     input
@@ -381,5 +383,13 @@ mod tests {
         let (min_ms, max_ms) = normalized_pause_range(12000, 3000);
         let sample = rand::thread_rng().gen_range(min_ms..=max_ms);
         assert!((3000..=12000).contains(&sample));
+    }
+
+    #[test]
+    fn key_input_marks_self_injected_extra_info() {
+        let input = key_input(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0));
+        unsafe {
+            assert_eq!(input.Anonymous.ki.dwExtraInfo, SELF_INJECTED_EXTRA_INFO);
+        }
     }
 }

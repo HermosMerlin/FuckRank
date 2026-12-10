@@ -9,6 +9,7 @@
 
 use crate::state::{State, StateMachine};
 use crate::tasks::WorkerTask;
+use crate::typer::SELF_INJECTED_EXTRA_INFO;
 use crossbeam_channel::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -95,15 +96,20 @@ pub fn is_hotkey(vk: u32, ctrl_down: bool, alt_down: bool) -> bool {
     vk == VK_G.0 as u32 && ctrl_down && alt_down
 }
 
-/// 仅物理按键的 keydown 才允许触发全局热键，注入事件绝不触发。
+/// 仅把带有本程序专属标记的注入事件视为自身输出；外部虚拟键盘/远程输入仍按真实输入处理。
+pub fn is_self_injected(flags: u32, extra_info: usize) -> bool {
+    (flags & LLKHF_INJECTED) != 0 && extra_info == SELF_INJECTED_EXTRA_INFO
+}
+
+/// 仅非本程序自身注入的 keydown 才允许触发全局热键。
 fn is_physical_hotkey(
     vk: u32,
     is_keydown: bool,
-    injected: bool,
+    self_injected: bool,
     ctrl_down: bool,
     alt_down: bool,
 ) -> bool {
-    !injected && is_keydown && is_hotkey(vk, ctrl_down, alt_down)
+    !self_injected && is_keydown && is_hotkey(vk, ctrl_down, alt_down)
 }
 
 fn is_key_down(vk: VIRTUAL_KEY) -> bool {
@@ -119,11 +125,12 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     let message = wparam.0 as u32;
     let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
+    let self_injected = is_self_injected(kb.flags.0, kb.dwExtraInfo);
 
-    if !injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
+    if !self_injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
         let ctrl = is_key_down(VK_CONTROL);
         let alt = is_key_down(VK_MENU);
-        if is_physical_hotkey(kb.vkCode, is_keydown, injected, ctrl, alt) {
+        if is_physical_hotkey(kb.vkCode, is_keydown, self_injected, ctrl, alt) {
             ctx.trigger();
             return Some(LRESULT(1));
         }
@@ -145,12 +152,27 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     let action = classify_manual_key(
         kb.vkCode,
         is_keydown,
-        injected,
+        self_injected,
         ctx.manual_mode,
         state,
         ctrl_or_alt_or_win,
         shift,
     );
+    if state == State::Typing || kb.vkCode == VK_G.0 as u32 {
+        log::debug!(
+            "hook: vk=0x{:02X} keydown={} self_injected={} (raw_injected={}, extra=0x{:X}) manual={} state={} mod={} shift={} action={:?}",
+            kb.vkCode,
+            is_keydown,
+            self_injected,
+            injected,
+            kb.dwExtraInfo,
+            ctx.manual_mode,
+            state.name(),
+            ctrl_or_alt_or_win,
+            shift,
+            action
+        );
+    }
     match action {
         ManualHookAction::SuppressTerminate => {
             let _ = ctx.tx.send(WorkerTask::TerminateManual);
@@ -197,7 +219,7 @@ pub fn run(sm: Arc<StateMachine>, tx: Sender<WorkerTask>, manual_mode: bool) -> 
             .map_err(|e| format!("GetModuleHandleW 失败: {e}"))?;
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0)
             .map_err(|e| format!("注册热键钩子失败: {e}"))?;
-        log::info!("热键 Ctrl+Alt+G 已注册");
+        log::info!("热键 Ctrl+Alt+G 已注册（manual_mode={manual_mode}）");
 
         let mut msg = MSG::default();
         loop {
@@ -388,6 +410,51 @@ mod tests {
         assert_eq!(
             classify_manual_key(VK_G.0 as u32, true, false, true, State::Typing, true, false),
             ManualHookAction::Pass
+        );
+    }
+
+    #[test]
+    fn self_injected_requires_flag_and_marker() {
+        assert!(is_self_injected(LLKHF_INJECTED, SELF_INJECTED_EXTRA_INFO));
+        assert!(!is_self_injected(0, SELF_INJECTED_EXTRA_INFO));
+        assert!(!is_self_injected(LLKHF_INJECTED, 0));
+        assert!(!is_self_injected(LLKHF_INJECTED, 0x1234));
+    }
+
+    #[test]
+    fn external_injected_keys_still_work_for_hotkey_and_manual_typing() {
+        let external = is_self_injected(LLKHF_INJECTED, 0);
+        assert!(!external);
+        assert!(is_physical_hotkey(
+            VK_G.0 as u32,
+            true,
+            external,
+            true,
+            true
+        ));
+        assert_eq!(
+            classify_manual_key(
+                VK_A.0 as u32,
+                true,
+                external,
+                true,
+                State::Typing,
+                false,
+                false
+            ),
+            ManualHookAction::SuppressNextChar
+        );
+        assert_eq!(
+            classify_manual_key(
+                VK_ESCAPE.0 as u32,
+                true,
+                external,
+                true,
+                State::Typing,
+                false,
+                false
+            ),
+            ManualHookAction::SuppressTerminate
         );
     }
 }
