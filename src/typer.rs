@@ -20,18 +20,64 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const EN_US_LAYOUT: isize = 0x0409_0409;
 
-pub fn get_foreground_layout() -> isize {
+/// 已保存的前台窗口及其原键盘布局句柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedLayout {
+    hwnd: isize,
+    hkl: isize,
+}
+
+/// 前台窗口切到 en-US 布局；已经是英文或前台窗口为空时返回 None。
+pub fn switch_to_english_layout() -> Option<SavedLayout> {
     unsafe {
         let hwnd: HWND = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
         let tid = GetWindowThreadProcessId(hwnd, None);
-        GetKeyboardLayout(tid).0 as isize
+        if tid == 0 {
+            return None;
+        }
+        let hkl = GetKeyboardLayout(tid).0 as isize;
+        if hkl == 0 || hkl == EN_US_LAYOUT {
+            return None;
+        }
+        if let Err(e) = PostMessageW(
+            hwnd,
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(EN_US_LAYOUT),
+        ) {
+            log::warn!("切换英文键盘布局失败: {e}");
+            return None;
+        }
+        Some(SavedLayout {
+            hwnd: hwnd.0 as isize,
+            hkl,
+        })
     }
 }
 
-pub fn set_foreground_layout(hkl: isize) {
+/// 恢复到记录的窗口（而不是当前前台窗口）。
+pub fn restore_layout(saved: SavedLayout) {
+    if saved.hwnd == 0 {
+        return;
+    }
     unsafe {
-        let hwnd: HWND = GetForegroundWindow();
-        let _ = PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
+        let hwnd = HWND(saved.hwnd as *mut _);
+        if let Err(e) = PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(saved.hkl)) {
+            log::warn!("恢复原键盘布局失败: {e}");
+        }
+    }
+}
+
+struct LayoutGuard(Option<SavedLayout>);
+
+impl Drop for LayoutGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            restore_layout(saved);
+        }
     }
 }
 
@@ -148,18 +194,12 @@ impl Typer {
             0.0
         };
 
-        let original = get_foreground_layout();
-        if original != EN_US_LAYOUT {
-            set_foreground_layout(EN_US_LAYOUT);
+        let _layout_guard = LayoutGuard(switch_to_english_layout());
+        if _layout_guard.0.is_some() {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let result = self.type_loop(&prepared, base_delay, jitter, cancel);
-
-        if original != EN_US_LAYOUT {
-            set_foreground_layout(original);
-        }
-        result
+        self.type_loop(&prepared, base_delay, jitter, cancel)
     }
 
     fn type_loop(
@@ -300,5 +340,16 @@ mod tests {
             prepare_output_text(&config("optimized"), "  a\n  b\n  c"),
             "a\nb\nc"
         );
+    }
+
+    #[test]
+    fn restore_layout_ignores_null_hwnd() {
+        let saved = SavedLayout {
+            hwnd: 0,
+            hkl: EN_US_LAYOUT,
+        };
+        let guard = LayoutGuard(Some(saved));
+        drop(guard);
+        restore_layout(saved);
     }
 }
