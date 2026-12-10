@@ -72,18 +72,47 @@ impl StateMachine {
 
     /// 尝试状态转换，成功返回 true。
     pub fn transition(&self, target: State) -> bool {
-        let current = {
+        self.transition_inner(None, target)
+    }
+
+    /// 仅当当前状态等于 `expected` 且迁移合法时执行状态转换，成功返回 true。
+    pub fn transition_from(&self, expected: State, target: State) -> bool {
+        self.transition_inner(Some(expected), target)
+    }
+
+    fn transition_inner(&self, expected: Option<State>, target: State) -> bool {
+        let result = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.can_transition_to(target) {
-                log::debug!("无效转换: {} -> {}", guard.name(), target.name());
-                return false;
+            let from = *guard;
+            if expected.is_some_and(|exp| from != exp) || !from.can_transition_to(target) {
+                Err(from)
+            } else {
+                *guard = target;
+                Ok(())
             }
-            *guard = target;
-            target
         };
-        log::info!("状态切换: {}", current.name());
-        self.notify(current);
-        true
+        match result {
+            Ok(()) => {
+                log::info!("状态切换: {}", target.name());
+                self.notify(target);
+                true
+            }
+            Err(from) => {
+                if let Some(exp) = expected {
+                    if from != exp {
+                        log::debug!(
+                            "跳过转换(预期 {}, 实际 {}): -> {}",
+                            exp.name(),
+                            from.name(),
+                            target.name()
+                        );
+                        return false;
+                    }
+                }
+                log::debug!("无效转换: {} -> {}", from.name(), target.name());
+                false
+            }
+        }
     }
 
     pub fn set_on_change(&self, callback: Option<Callback>) {
@@ -225,5 +254,26 @@ mod tests {
             *changes.lock().unwrap(),
             vec![State::Ready, State::Requesting]
         );
+    }
+
+    #[test]
+    fn transition_from_succeeds_when_expected_and_valid() {
+        let sm = StateMachine::new();
+        assert!(sm.transition_from(State::Idle, State::Ready));
+        assert_eq!(sm.state(), State::Ready);
+    }
+
+    #[test]
+    fn transition_from_fails_when_expected_mismatches() {
+        let sm = StateMachine::new();
+        assert!(!sm.transition_from(State::Error, State::Ready));
+        assert_eq!(sm.state(), State::Idle);
+    }
+
+    #[test]
+    fn transition_from_fails_when_transition_invalid() {
+        let sm = StateMachine::new();
+        assert!(!sm.transition_from(State::Idle, State::Requesting));
+        assert_eq!(sm.state(), State::Idle);
     }
 }
