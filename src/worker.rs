@@ -128,17 +128,19 @@ impl Shared {
     // -----------------------------------------------------------------------
 
     pub fn handle_hotkey(self: &Arc<Self>) {
-        let (kind, has_cached) = {
+        let (epoch, kind, has_cached) = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
             let ws = self.lock_ws();
             (
+                self.current_epoch(),
                 ws.answer.as_ref().map(|a| a.kind),
                 !ws.cached_answer.is_empty(),
             )
         };
         match hotkey_action(self.sm.state(), kind, has_cached, &self.config.typing_mode) {
             HotkeyAction::Request => self.do_request(None),
-            HotkeyAction::StartManual => self.start_manual(),
-            HotkeyAction::AutoType => self.do_type(),
+            HotkeyAction::StartManual => self.start_manual(epoch),
+            HotkeyAction::AutoType => self.do_type(epoch),
             HotkeyAction::AbortTyping => self.abort_typing(),
             HotkeyAction::Ignore => log::debug!("当前 {}，忽略热键", self.sm.state().name()),
         }
@@ -307,7 +309,7 @@ impl Shared {
                 // 不想输入时按热键终止（TYPING -> IDLE）。
                 if applied == Some(true) && is_code {
                     log::info!("程序题答案已就绪，自动进入模拟输出");
-                    self.start_output();
+                    self.start_output(epoch);
                 }
             }
         }
@@ -328,27 +330,48 @@ impl Shared {
     }
 
     /// 按 `typing_mode` 开始模拟输出（auto = 立即逐字输出，manual = 逐字待命）。
-    fn start_output(self: &Arc<Self>) {
+    fn start_output(self: &Arc<Self>, epoch: u64) {
         if self.config.typing_mode == "manual" {
-            self.start_manual();
+            self.start_manual(epoch);
         } else {
-            self.do_type();
+            self.do_type(epoch);
         }
     }
 
-    pub fn do_type(self: &Arc<Self>) {
-        if !self.sm.transition(State::Typing) {
+    fn wait_before_typing(&self, epoch: u64, total: Duration) -> bool {
+        let deadline = std::time::Instant::now() + total;
+        loop {
+            if !self.epoch_unchanged(epoch) || !self.running.load(Ordering::SeqCst) {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return self.epoch_unchanged(epoch) && self.running.load(Ordering::SeqCst);
+            }
+            let remaining = deadline - now;
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+
+    pub fn do_type(self: &Arc<Self>, epoch: u64) {
+        let started = self
+            .with_epoch(epoch, || {
+                if !self.sm.transition_from(State::Ready, State::Typing) {
+                    return false;
+                }
+                let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+                true
+            })
+            .unwrap_or(false);
+        if !started {
             return;
         }
-        let _ = self.tray.send(TrayCmd::SetState(State::Typing));
-        let epoch = self.current_epoch();
 
         let this = Arc::clone(self);
         std::thread::spawn(move || {
             // 给输入法/焦点切换留出 2 秒缓冲，避免首字符丢失
             log::info!("2 秒后开始输出...");
-            std::thread::sleep(Duration::from_secs(2));
-            if !this.epoch_unchanged(epoch) {
+            if !this.wait_before_typing(epoch, Duration::from_secs(2)) {
                 log::info!("输出已被强制重置取消");
                 return;
             }
@@ -358,9 +381,9 @@ impl Shared {
                 log::warn!("缓存为空，无内容可输出");
             } else {
                 let shared = Arc::clone(&this);
-                let finished = this
-                    .typer
-                    .type_text(&text, &|| !shared.epoch_unchanged(epoch));
+                let finished = this.typer.type_text(&text, &|| {
+                    !shared.epoch_unchanged(epoch) || !shared.running.load(Ordering::SeqCst)
+                });
                 if !finished {
                     log::info!("输出已中断，保持空闲");
                 }
@@ -421,21 +444,27 @@ impl Shared {
         }
     }
 
-    pub fn start_manual(&self) {
-        if !self.sm.transition(State::Typing) {
-            return;
-        }
-        let _ = self.tray.send(TrayCmd::SetState(State::Typing));
-
-        let text = { self.lock_ws().cached_answer.clone() };
-        let text = prepare_output_text(&self.config, &text);
-        let chars: Vec<char> = text.chars().collect();
-
-        let mut ws = self.lock_ws();
-        ws.manual_chars = chars;
-        ws.manual_idx = 0;
-        ws.manual_active = true;
-        log::info!("进入手动输出模式，按 a-z 逐字输出，ESC 终止");
+    pub fn start_manual(&self, epoch: u64) {
+        self.with_epoch(epoch, || {
+            let text = { self.lock_ws().cached_answer.clone() };
+            let text = prepare_output_text(&self.config, &text);
+            if text.is_empty() {
+                log::warn!("缓存答案为空，无法进入手动输出模式");
+                return;
+            }
+            if !self.sm.transition_from(State::Ready, State::Typing) {
+                return;
+            }
+            let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+            let chars: Vec<char> = text.chars().collect();
+            {
+                let mut ws = self.lock_ws();
+                ws.manual_chars = chars;
+                ws.manual_idx = 0;
+                ws.manual_active = true;
+            }
+            log::info!("进入手动输出模式，按 a-z 逐字输出，ESC 终止");
+        });
     }
 
     pub fn type_next_char(&self) {
