@@ -3,6 +3,7 @@
 //! HTTP 层通过 [`HttpClient`] 抽象，默认实现用 `ureq`；测试可注入假客户端，
 //! 从而在不联网的情况下验证重试、响应解析与分类。
 
+use crate::answer::FillQuestion;
 use crate::config::Config;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -31,6 +32,7 @@ const CLASSIFIER_PROMPT: &str = "你是题目识别器。判断用户文本是�
 pub enum QuestionClass {
     NotQuestion,
     Code,
+    Fill,
     Single,
     Boolean,
     /// 多选题等本工具不支持的题型。
@@ -42,6 +44,7 @@ impl QuestionClass {
         match self {
             QuestionClass::NotQuestion => "NOT_QUESTION",
             QuestionClass::Code => "CODE",
+            QuestionClass::Fill => "FILL",
             QuestionClass::Single => "SINGLE",
             QuestionClass::Boolean => "BOOLEAN",
             QuestionClass::Unsupported => "UNSUPPORTED",
@@ -52,7 +55,10 @@ impl QuestionClass {
     pub fn should_answer(self) -> bool {
         matches!(
             self,
-            QuestionClass::Code | QuestionClass::Single | QuestionClass::Boolean
+            QuestionClass::Code
+                | QuestionClass::Fill
+                | QuestionClass::Single
+                | QuestionClass::Boolean
         )
     }
 }
@@ -215,8 +221,23 @@ impl AIClient {
 
     /// 发送非流式请求，返回清洗后的纯文本。
     pub fn ask(&self, question: &str) -> Result<String, String> {
-        let system_content = build_system_content(&self.config);
-        let payload = build_chat_payload(&self.config, question, &system_content, 0.2);
+        let payload = match FillQuestion::detect(question) {
+            Some(fill) => {
+                let count = fill.count();
+                if count == 0 {
+                    log::warn!("填空位置缺失，请复制带有占位符的完整题目");
+                    return Ok("[[UNSUPPORTED]]".into());
+                }
+                let system = fill_system_content(&self.config, count);
+                build_chat_payload(&self.config, &fill.numbered(), &system, 0.2)
+            }
+            None => build_chat_payload(
+                &self.config,
+                question,
+                &build_system_content(&self.config),
+                0.2,
+            ),
+        };
         let url = format!("{}/chat/completions", self.base_url);
 
         let resp = self.send_chat_request(&url, payload)?;
@@ -245,6 +266,14 @@ impl AIClient {
 
     /// 新增：判定文本是否为需要作答的题目，以及题型。
     pub fn classify(&self, text: &str) -> Result<QuestionClass, String> {
+        // 复制的模板可能只有源码。已知空位时直接作答，不让分类器把它当作无关代码。
+        if let Some(fill) = FillQuestion::detect(text) {
+            return Ok(if fill.count() == 0 {
+                QuestionClass::Unsupported
+            } else {
+                QuestionClass::Fill
+            });
+        }
         let payload = build_chat_payload(&self.config, text, CLASSIFIER_PROMPT, 0.0);
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -420,18 +449,27 @@ fn format_api_error(prefix: &str, status: u16, body: &str) -> String {
     }
 }
 
-/// 组装 system 内容：用户 prompt → （optimized 时）K&R 要求 →
-/// 输出语言指令 → 题型协议（最后一条指令）。
-pub fn build_system_content(config: &Config) -> String {
-    let language = {
-        let trimmed = config.answer_language.trim();
-        if trimmed.is_empty() {
-            "C++"
-        } else {
-            trimmed
-        }
-    };
+fn language_instruction(config: &Config) -> String {
+    let language = config.answer_language.trim();
+    let language = if language.is_empty() { "C++" } else { language };
+    format!(
+        "\n\n请使用 {language} 语言解答并输出代码；如果题目示例中的代码语言，或题目要求使用的语言，与 {language} 不同，一律以 {language} 为准。"
+    )
+}
 
+fn fill_system_content(config: &Config, count: usize) -> String {
+    format!(
+        "请解答填空题。{}\n\
+题面有 {count} 个空，用 [[空1]] 到 [[空{count}]] 标出。按编号顺序只给出各空需要填入的原文。\n\
+保留必要的空格，不重复空外的引号、分号或代码。函数体也写在一行内。不要输出完整程序、解释、编号或 Markdown。\n\
+第一行只写 [[FILL]]，下一行写恰好 {count} 个非空字符串组成的 JSON 数组。按 JSON 规则转义引号和反斜杠。\
+字符串中不得有实际的换行、制表符或其他控制字符。如果题干不足以确定答案，只输出 [[UNSUPPORTED]]。",
+        language_instruction(config)
+    )
+}
+
+/// 组装常规题目的系统提示词，最后追加题目类型协议。
+pub fn build_system_content(config: &Config) -> String {
     // 提示词是内置的，配置里只保留 answer_language。
     let mut system_content =
         "你是一位编程专家。请解答用户给出的题目，直接输出答案，不要输出解释说明。".to_string();
@@ -444,9 +482,7 @@ pub fn build_system_content(config: &Config) -> String {
     }
 
     // 语言段用配置值填充；题目示例/要求与之冲突时，以配置为准。
-    system_content.push_str(&format!(
-        "\n\n请使用 {language} 语言解答并输出代码；如果题目示例中的代码语言，或题目要求使用的语言，与 {language} 不同，一律以 {language} 为准。"
-    ));
+    system_content.push_str(&language_instruction(config));
     system_content.push_str(ANSWER_PROTOCOL);
     system_content
 }
@@ -951,6 +987,44 @@ mod tests {
         let system = sent["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("Python"));
         assert!(!system.contains("{answer_language}"));
+    }
+
+    #[test]
+    fn fill_numbers_every_gap_and_skips_remote_classification() {
+        let raw = "[[FILL]]\n[\"friend\", \"ostream&\"]";
+        for mode in ["raw", "optimized"] {
+            let http = FakeHttp::new(vec![ok_json(&chat_body(raw))]);
+            let mut cfg = config();
+            cfg.output_mode = mode.to_string();
+            let client = AIClient::with_http(cfg, http.clone(), 0);
+            let question = "@@ istream& operator>>();\nfriend @@ operator<<();";
+            let class = client.classify(question).unwrap();
+            assert_eq!(class, QuestionClass::Fill);
+            assert!(class.should_answer());
+            assert_eq!(client.ask(question).unwrap(), raw);
+            let calls = http.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let payload: Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+            let system = payload["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("[[FILL]]"));
+            assert!(system.contains("2 个空"));
+            assert!(system.contains("C++"));
+            assert!(!system.contains("K&R"));
+            assert_eq!(
+                payload["messages"][1]["content"],
+                "[[空1]] istream& operator>>();\nfriend [[空2]] operator<<();"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_without_positions_never_asks_for_a_program() {
+        let http = FakeHttp::new(vec![]);
+        let client = AIClient::with_http(config(), http.clone(), 0);
+        let text = "程序填空题，请填空使下面代码满足题意。";
+        assert_eq!(client.classify(text).unwrap(), QuestionClass::Unsupported);
+        assert_eq!(client.ask(text).unwrap(), "[[UNSUPPORTED]]");
+        assert!(http.calls.lock().unwrap().is_empty());
     }
 
     #[test]

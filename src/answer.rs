@@ -1,13 +1,15 @@
 //! 答案载体与解析 —— 对应 core.py 的 `AnswerKind` / `Answer` / `parse_answer`。
 
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerKind {
     /// 代码题
     Code,
+    /// 填空题，按题面顺序一次交付一空。
+    Fill,
     /// 单选题
     Single,
     /// 判断题
@@ -18,19 +20,21 @@ impl AnswerKind {
     pub fn name(&self) -> &'static str {
         match self {
             AnswerKind::Code => "CODE",
+            AnswerKind::Fill => "FILL",
             AnswerKind::Single => "SINGLE",
             AnswerKind::Boolean => "BOOLEAN",
         }
     }
 }
 
-/// 带类型的答案载体。`text` 为代码正文或规范化后的选项串。
+/// 填空答案单独存储，避免被当成整段代码交给自动输出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub kind: AnswerKind,
     pub text: String,
     pub choices: Vec<String>,
     pub value: Option<bool>,
+    pub blanks: Vec<String>,
 }
 
 impl Answer {
@@ -40,6 +44,15 @@ impl Answer {
             text: text.into(),
             choices: Vec::new(),
             value: None,
+            blanks: Vec::new(),
+        }
+    }
+
+    fn fill(blanks: Vec<String>) -> Self {
+        Self {
+            kind: AnswerKind::Fill,
+            blanks,
+            ..Self::code("")
         }
     }
 
@@ -50,6 +63,7 @@ impl Answer {
             choices: vec![text.clone()],
             text,
             value: None,
+            blanks: Vec::new(),
         }
     }
 
@@ -59,16 +73,13 @@ impl Answer {
             text: if value { "正确" } else { "错误" }.to_string(),
             choices: Vec::new(),
             value: Some(value),
+            blanks: Vec::new(),
         }
     }
 }
 
-const TRUE_VALUES: &[&str] = &[
-    "T", "TRUE", "对", "正确", "是", "√", "✓", "✔", "YES", "Y",
-];
-const FALSE_VALUES: &[&str] = &[
-    "F", "FALSE", "错", "错误", "否", "×", "✗", "✘", "NO", "N",
-];
+const TRUE_VALUES: &[&str] = &["T", "TRUE", "对", "正确", "是", "√", "✓", "✔", "YES", "Y"];
+const FALSE_VALUES: &[&str] = &["F", "FALSE", "错", "错误", "否", "×", "✗", "✘", "NO", "N"];
 
 fn marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -104,6 +115,89 @@ fn looks_like_choice(text: &str) -> bool {
         || text.contains("选择题")
 }
 
+/// PTA 的复制按钮和还原后的网页选区均用 @@ 占位。
+/// 其他平台兼容下划线和带填空提示的空括号。空数为零表示题面丢失了位置。
+pub(crate) struct FillQuestion<'a> {
+    text: &'a str,
+    markers: &'static Regex,
+}
+
+impl<'a> FillQuestion<'a> {
+    pub fn detect(text: &'a str) -> Option<Self> {
+        static PTA: LazyLock<Regex> = LazyLock::new(|| Regex::new("@@").unwrap());
+        static DIFF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@").unwrap());
+        static SCORES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?m)^[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*分[ \t]*\r?$").unwrap()
+        });
+        static UNDERLINE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?-u:\b)_{3,}(?-u:\b)|＿{3,}").unwrap());
+        static PARENS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"（[ \t　]*）|\([ \t　]+\)").unwrap());
+
+        let explicit = text.contains("填空") || text.contains("填写空白");
+        let code = text.contains([';', '{', '}']) || text.contains("#include");
+        let maybe_score = (explicit || code) && text.contains('分');
+        let maybe_line = text.contains("___") || text.contains("＿＿＿");
+        let markers = if text.contains("@@") && !DIFF.is_match(text) {
+            &PTA
+        } else if !(explicit || maybe_score || maybe_line)
+            || looks_like_choice(text)
+            || looks_like_boolean(text)
+        {
+            return None;
+        } else if maybe_score && SCORES.is_match(text) {
+            &SCORES
+        } else if UNDERLINE.is_match(text) && text.contains(char::is_alphanumeric) {
+            &UNDERLINE
+        } else if explicit {
+            &PARENS
+        } else {
+            return None;
+        };
+        Some(Self { text, markers })
+    }
+
+    pub fn count(&self) -> usize {
+        self.markers.find_iter(self.text).count()
+    }
+
+    pub fn numbered(&self) -> String {
+        let mut index = 0;
+        self.markers
+            .replace_all(self.text, |_: &regex::Captures| {
+                index += 1;
+                format!("[[空{index}]]")
+            })
+            .into_owned()
+    }
+
+    fn parse(&self, raw: &str) -> Option<Answer> {
+        static MAIN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\bmain\s*\([^)]*\)\s*\{").unwrap());
+        let (marker, json) = raw.trim().split_once('\n')?;
+        if !nfkc(marker.trim()).eq_ignore_ascii_case("[[FILL]]") {
+            return None;
+        }
+        // 只规范化标记，答案里的全角字符、星号和首尾空格必须原样保留。
+        let blanks: Vec<String> = serde_json::from_str(json).ok()?;
+        if blanks.is_empty()
+            || blanks.len() != self.count()
+            || blanks.iter().any(|s| {
+                s.trim().is_empty()
+                    || s.chars().any(char::is_control)
+                    || s.contains(['\u{2028}', '\u{2029}'])
+                    || s.contains("```")
+                    || s.contains("[[空")
+                    || MAIN.is_match(s)
+            })
+        {
+            return None;
+        }
+        Some(Answer::fill(blanks))
+    }
+}
+
 /**
  * 解析模型响应。
  *
@@ -114,6 +208,10 @@ fn looks_like_choice(text: &str) -> bool {
 pub fn parse_answer(raw: &str, question: &str) -> Option<Answer> {
     if raw.trim().is_empty() {
         return None;
+    }
+    // 先约束填空题，再考虑普通代码回退。错标、少答和多答一律不输出。
+    if let Some(fill) = FillQuestion::detect(question) {
+        return fill.parse(raw);
     }
 
     let first = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -142,7 +240,7 @@ pub fn parse_answer(raw: &str, question: &str) -> Option<Answer> {
         };
     }
 
-    if upper_first.starts_with("[[UNSUPPORTED]]") {
+    if upper_first.starts_with("[[UNSUPPORTED]]") || upper_first.starts_with("[[FILL") {
         return None;
     }
 
@@ -206,6 +304,76 @@ mod tests {
         let a = parse_answer(raw, "写一个C程序").unwrap();
         assert_eq!(a.kind, AnswerKind::Code);
         assert_eq!(a.text, raw);
+    }
+
+    #[test]
+    fn fill_preserves_syntax_and_spaces_without_producing_code() {
+        let answer = parse_answer(
+            "［［ＦＩＬＬ］］\r\n[\" 中文Ａ \",\"*p\", \"\\\"area=\\\"<<r\", \"a[i]\", \"\\\\n\"]",
+            "cout<<\"@@\"; @@ = @@; @@; @@;",
+        )
+        .unwrap();
+        assert_eq!(answer.kind, AnswerKind::Fill);
+        assert!(answer.text.is_empty());
+        assert_eq!(
+            answer.blanks,
+            [" 中文Ａ ", "*p", "\"area=\"<<r", "a[i]", "\\n"]
+        );
+    }
+
+    #[test]
+    fn fill_rejects_entire_malformed_or_incomplete_answer() {
+        for raw in [
+            "int main() {}",
+            "[[CODE]]\nint main() {}",
+            "[[CHOICE:A]]",
+            "[[FILL]]\n[\"x\"]",
+            "[[FILL]]\n[\"x\",\"y\",\"z\"]",
+            "[[FILL]]\n[\"x\",0]",
+            "[[FILL]]\n[\"x\",\" \"]",
+            "[[FILL]]\n[\"x\",\"y\\n\"]",
+            "[[FILL]]\n[\"x\",\"y\\t\"]",
+            "[[FILL]]\n[\"x\",\"y\\u2028z\"]",
+            "[[FILL]]\n[\"x\",\"y\"]\n解释",
+            "[[FILL]]\n[\"[[空1]]\",\"y\"]",
+            "[[UNSUPPORTED]]",
+        ] {
+            assert!(parse_answer(raw, "void f(@@ a, @@ b);").is_none(), "{raw}");
+        }
+        assert!(parse_answer("[[FILL]]\n[\"x\"]", "普通代码题").is_none());
+        assert!(parse_answer("[[FILL]]\n[\"int main() { return 0; }\"]", "int x = @@;").is_none());
+        assert!(parse_answer("[[CODE]]\nfoo", "程序填空题，丢失了标记").is_none());
+    }
+
+    #[test]
+    fn fill_marks_only_the_expected_gaps() {
+        for (question, expected) in [
+            ("cout<<\"@@\"<<endl;", "cout<<\"[[空1]]\"<<endl;"),
+            ("return @@ - 1;", "return [[空1]] - 1;"),
+            ("void f(@@ x, @@ y);", "void f([[空1]] x, [[空2]] y);"),
+            (
+                "填空题\n分数 5\r\n2 分\r\n3 分\r\n",
+                "填空题\n分数 5\r\n[[空1]]\n[[空2]]\n",
+            ),
+            ("int a = ____;", "int a = [[空1]];"),
+            ("地球的卫星是____。", "地球的卫星是[[空1]]。"),
+            ("填空：x=（ ），y=（）。", "填空：x=[[空1]]，y=[[空2]]。"),
+        ] {
+            let fill = FillQuestion::detect(question).unwrap();
+            assert_eq!(fill.numbered(), expected);
+            assert_eq!(fill.count(), expected.matches("[[空").count());
+        }
+        for text in [
+            "单选题：____\nA. int x;\nB. int y;",
+            "判断题：int a; 这条语句是否正确？",
+            "分数 10\n请写一个程序：int main() {}",
+            "@@ -1,2 +1,4 @@\n+return 0;",
+            "定义 __init__ 函数",
+            "int foo___bar = 1;",
+            "____________",
+        ] {
+            assert!(FillQuestion::detect(text).is_none(), "{text}");
+        }
     }
 
     #[test]
