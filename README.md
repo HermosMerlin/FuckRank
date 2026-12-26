@@ -8,7 +8,7 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 - 填空题由你选输入框，按一次 `F` 填一空，托盘数字显示剩余空数。
 - 代码题答案自动模拟键盘输入；单选题、判断题只在托盘图标上显示答案。
 - 可选的剪贴板监听：定时检查剪贴板，自动判断是不是题目并生成答案。
-- 兼容 OpenAI Chat Completions（`/chat/completions`），健康检查支持 `/models` 探活或 `passive` 跳过。
+- 兼容 OpenAI Chat Completions（`/chat/completions`），启动时自动通过 `/models` 检查连接。
 - 输出语言可配置（`answer_language`，默认 `C++`）。
 - 可调打字延迟、抖动、长停顿、缩进模式和编辑器自动补全大括号处理。
 - 强制重置会立即作废在途请求和输出。
@@ -27,7 +27,7 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 
 - 左键点击托盘图标或再次启动 EXE 打开面板。关闭窗口会返回托盘，未保存的修改在本次运行中保留。右键菜单提供模型连接、暂停服务、强制重置、查看日志和退出。
 - **概览**显示当前生效的模型、输出模式和快捷键。面板打开期间暂停接题，强制重置仍然有效，关闭后恢复。手动暂停会保持到主动恢复或程序重启，后台健康检查继续运行。请求或打字时，请先结束任务或强制重置再打开面板。
-- **模型连接**中的“测试连接”异步请求填写的地址下的 `/models`，即使勾选了“跳过启动探活”也会实际访问接口。成功只表示该接口可访问，不能证明指定模型可用。只向信任的服务提供密钥。
+- **模型连接**默认使用 DeepSeek，也可以选择自定义 OpenAI 兼容地址。输入密钥后自动获取模型列表，也可点击“刷新并测试”。切换服务商或更改地址时清空输入框中的密钥。只有自定义接口返回 404 或 405 时才允许手填模型 ID，此时无法确认密钥和模型权限。
 - **输出设置**可选择语言、输入方式、缩进和括号处理。“调整节奏”可设置输入间隔、抖动、停顿概率和时长。
 - **监听与识别**可分别开关剪贴板自动判题和主屏 OCR。开启监听会将新复制的内容发给模型，OCR 热键会发送主屏截图。请按需开启。面板打开或手动暂停期间复制的内容不会在恢复时自动补发。
 - “保存”只写入磁盘，“保存并重启”会重新启动程序并应用配置。“撤销修改”返回上次保存的值。配置文件损坏或已在外部修改时，面板会阻止覆盖。
@@ -70,7 +70,7 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `api_key` | `""` | API 密钥 |
-| `base_url` | `""` | 例如 `https://api.openai.com/v1` |
+| `base_url` | `https://api.deepseek.com` | 例如 `https://api.openai.com/v1` |
 | `model` | `""` | 模型名 |
 | `answer_language` | `"C++"` | 生成代码使用的语言；与题目要求冲突时以此为准 |
 | `typing_mode` | `"manual"` | 代码题用 `manual` 按 a–z 逐字输出，或用 `auto` 自动逐字输出。填空题始终等你按 `F` |
@@ -85,7 +85,6 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 | `editor_auto_brace` | `true` | 输入 `{` 后删除编辑器自动补全的 `}` |
 | `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
 | `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
-| `health_check_mode` | `"models"` | `models` 请求 `/models` 探活（不支持的网关可改用 `passive`）；`passive` 仅校验必填配置并跳过探活 |
 | `ocr_enabled` | `true` | 是否启用 `Ctrl+Shift+V` 截屏 OCR 识题模式 |
 | `ocr_base_url` | `"https://api.deepseek.com"` | DeepSeek 官方 OCR 接口地址 |
 | `ocr_api_key` | `""` | OCR 专用 API Key；留空时复用 `api_key` |
@@ -182,7 +181,7 @@ cargo clippy --all-targets
 - 托盘线程：图标与菜单消息泵。
 - 设置线程：首次打开时初始化 Slint 和 Winit 软件渲染后端，面板关闭时隐藏窗口。界面和 SVG 资源编译进 EXE。
 - Worker 线程：channel 收任务；HTTP 请求和自动输出各自起临时线程。
-- 健康检测线程：IDLE / ERROR 时按 `health_check_mode` 执行探活（`models` 请求 `/models`，`passive` 跳过探活），成功后把状态拉回 READY。
+- 健康检测线程：IDLE / ERROR 时请求 `/models` 探活，成功后把状态拉回 READY。
 - 剪贴板监听线程：轮询、分类、投递任务。
 - `AtomicU64` epoch 用于强制重置时作废在途请求和输出。
 - 键盘模拟通过 `KEYBDINPUT.dwExtraInfo` 标记自身注入，钩子仅跳过本程序输出，外部虚拟键盘/远程输入仍可正常触发热键与手动打字。

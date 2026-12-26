@@ -1,4 +1,4 @@
-import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 
 component Label inherits Text {
     color: #1d2a44;
@@ -68,7 +68,9 @@ component Field inherits Rectangle {
     in property <string> placeholder-text;
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
+    callback edited;
     input := LineEdit {
+        edited(_) => { root.edited(); }
         width: parent.width;
         height: 34px;
         input-type: root.input-type;
@@ -111,7 +113,24 @@ export component SettingsWindow inherits Window {
     in-out property <string> endpoint;
     in-out property <string> api-key;
     in-out property <string> model;
-    in-out property <bool> passive;
+    in-out property <bool> custom;
+    in property <string> deepseek-url;
+    in-out property <[string]> models;
+    in-out property <int> revision;
+    in-out property <bool> manual-id;
+    in-out property <string> probe-status;
+    in-out property <bool> probe-error;
+    callback lookup(bool);
+    function change-address() {
+        root.api-key = "";
+        root.model = "";
+        root.lookup(false);
+    }
+    changed page => {
+        if root.page == 1 && !root.testing && root.models.length == 0 && root.api-key != "" {
+            root.lookup(false);
+        }
+    }
     in-out property <string> language;
     in-out property <bool> automatic;
     in-out property <bool> optimized;
@@ -132,7 +151,6 @@ export component SettingsWindow inherits Window {
     in-out property <bool> failed;
     in-out property <bool> testing;
     callback save(bool);
-    callback test;
     callback revert;
     callback open-files(bool);
     callback toggle-pause;
@@ -214,21 +232,47 @@ export component SettingsWindow inherits Window {
         if root.page == 1: VerticalLayout {
             spacing: 12px;
             Box {
-                Row { title: "API 地址"; Field { width: 370px; text <=> root.endpoint; placeholder-text: "https://api.openai.com/v1"; } }
+                Row {
+                    title: "服务商";
+                    Rectangle { width: 360px; ComboBox {
+                        width: parent.width; height: 34px;
+                        model: ["DeepSeek", "自定义 OpenAI 兼容接口"];
+                        current-index: root.custom ? 1 : 0;
+                        selected(value) => {
+                            if (value != "DeepSeek") != root.custom {
+                                root.custom = value != "DeepSeek";
+                                root.endpoint = root.custom ? "" : root.deepseek-url;
+                                root.change-address();
+                            }
+                        }
+                    } }
+                }
+                if root.custom: Rule {}
+                if root.custom: Row {
+                    title: "API 地址";
+                    Field { width: 360px; text <=> root.endpoint; placeholder-text: "https://example.com/v1"; edited => { root.change-address(); } }
+                }
                 Rule {}
-                Row { title: "API 密钥"; Field { width: 370px; text <=> root.api-key; input-type: password; placeholder-text: "输入密钥"; } }
-                Rule {}
-                Row { title: "模型名称"; Field { width: 370px; text <=> root.model; placeholder-text: "填写服务商提供的模型 ID"; } }
-            }
-            Box {
-                Row { title: "跳过启动探活"; note: "适用于不支持 /models 的接口"; Switch { checked <=> root.passive; } }
+                Row { title: "API 密钥"; Field { width: 360px; text <=> root.api-key; input-type: password; placeholder-text: "填写后自动获取模型列表"; edited => { root.lookup(false); } } }
                 Rule {}
                 Row {
-                    title: "测试当前填写的地址和密钥"; note: "只请求 /models，不发送题目或截图";
-                    Rectangle { width: 114px; Button { height: 34px; text: root.testing ? "正在连接…" : "测试连接"; enabled: !root.testing; clicked => { root.test(); } } }
+                    title: "模型 ID";
+                    if root.models.length > 0: Rectangle { width: 238px; ComboBox {
+                        width: parent.width; height: 34px;
+                        model: root.models;
+                        current-value: root.model;
+                        selected(value) => { root.model = value; }
+                    } }
+                    if root.models.length == 0: Field { width: 238px; enabled: root.manual-id; text <=> root.model; placeholder-text: root.manual-id ? "输入模型 ID" : "等待获取模型"; }
+                    Rectangle { width: 108px; Button { width: parent.width; height: 34px; text: root.testing ? "检测中…" : "刷新并测试"; enabled: !root.testing; clicked => { root.lookup(true); } } }
                 }
             }
-            Hint { text: "密钥保存在本机 config.json 中。分享便携版时请只发送 EXE。"; }
+            Label {
+                height: 40px; wrap: word-wrap;
+                text: root.probe-status == "" ? "使用 /models 自动检查连接，不发送题目或截图。" : root.probe-status;
+                color: root.probe-error ? #bc4c42 : #527695;
+            }
+            Hint { text: "更换服务商或修改地址会清空密钥。请只使用可信接口。"; }
             Rectangle {}
         }
         if root.page == 2: VerticalLayout {

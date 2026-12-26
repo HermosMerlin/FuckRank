@@ -25,7 +25,6 @@ pub(super) fn config() -> Config {
         typing_mode: "manual".to_string(),
         clipboard_watch_enabled: false,
         clipboard_watch_interval_ms: 1500,
-        health_check_mode: "models".to_string(),
         ocr_enabled: true,
         ocr_base_url: "https://api.deepseek.com".to_string(),
         ocr_api_key: String::new(),

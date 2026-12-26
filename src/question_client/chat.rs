@@ -135,36 +135,52 @@ impl QuestionClient {
             return (false, format!("配置缺少 {}", missing.join("、")));
         }
 
-        if self.config.health_check_mode == "passive" {
-            return (
+        match self.discover_models() {
+            Ok(Some(_)) => (true, "API 连接正常".into()),
+            Ok(None) => (
                 true,
-                "已跳过 /models 探活（health_check_mode=passive）".to_string(),
-            );
+                "接口不支持 /models，使用手填模型，未验证调用权限".into(),
+            ),
+            Err(e) => (false, e),
         }
+    }
 
+    /// 无需预先指定模型。仅自定义网关的 404/405 表示可退回手动输入。
+    pub fn discover_models(&self) -> Result<Option<Vec<String>>, String> {
+        if self.base_url.is_empty() || self.config.api_key.trim().is_empty() {
+            return Err("请填写 API 地址和密钥".into());
+        }
         let url = format!("{}/models", self.base_url);
-        let headers = vec![(
+        let headers = [(
             "Authorization".to_string(),
             format!("Bearer {}", self.config.api_key),
         )];
-        match self.http.request("GET", &url, &headers, None, 5, 10) {
-            Ok(resp) if resp.status == 200 => (true, "API 连接正常".to_string()),
-            Ok(resp) if resp.status == 401 => (false, "API Key 无效或已过期".to_string()),
-            Ok(resp) if resp.status == 404 || resp.status == 405 => (
-                false,
-                format!(
-                    "API /models 返回状态码 {}，可在 config.json 中将 health_check_mode 设为 \"passive\" 以跳过探活",
-                    resp.status
-                ),
-            ),
-            Ok(resp) => (false, format!("API 返回状态码 {}", resp.status)),
-            Err(HttpError::Connection(_)) => (
-                false,
-                "无法连接到 API 服务器，请检查网络或 base_url".to_string(),
-            ),
-            Err(HttpError::Timeout) => (false, "API 连接超时".to_string()),
-            Err(e) => (false, format!("API 检查失败: {e}")),
+        let resp = self
+            .http
+            .request("GET", &url, &headers, None, 5, 10)
+            .map_err(|e| match e {
+                HttpError::Timeout => "API 连接超时",
+                _ => "无法连接到 API 服务器，请检查地址或网络",
+            })?;
+        match resp.status {
+            401 | 403 => return Err("API Key 无效或已过期，或没有访问权限".into()),
+            404 | 405 if !self.config.is_deepseek() => return Ok(None),
+            200 => {}
+            status => return Err(format!("/models 返回状态码 {status}")),
         }
+        let data: Value = serde_json::from_str(&resp.body).map_err(|_| "模型列表不是有效 JSON")?;
+        let rows = data["data"].as_array().ok_or("模型列表缺少 data 数组")?;
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in rows.iter().filter_map(|m| m["id"].as_str()).map(str::trim) {
+            if !id.is_empty() && seen.insert(id) {
+                ids.push(id.to_string());
+            }
+        }
+        if ids.is_empty() {
+            return Err("接口未返回可用的模型 ID".into());
+        }
+        Ok(Some(ids))
     }
 
     /// 三类请求都不能把被截断的回复交给后续解析或键盘输出。
@@ -1014,7 +1030,7 @@ mod tests {
 
     #[test]
     fn health_check_ok_and_unauthorized() {
-        let ok = FakeHttp::new(vec![ok_json("{}")]);
+        let ok = FakeHttp::new(vec![ok_json(r#"{"data":[{"id":"test"}]}"#)]);
         let client = QuestionClient::with_http(config(), ok, 0);
         assert_eq!(client.health_check(), (true, "API 连接正常".to_string()));
 
@@ -1026,7 +1042,7 @@ mod tests {
         let client = QuestionClient::with_http(config(), unauthorized, 0);
         let (ok, msg) = client.health_check();
         assert!(!ok);
-        assert_eq!(msg, "API Key 无效或已过期");
+        assert!(msg.contains("API Key 无效"));
     }
 
     #[test]
@@ -1043,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn health_check_validates_config_supports_passive_and_hints_on_404_405() {
+    fn health_check_requires_credentials_and_only_falls_back_for_custom_404_405() {
         let mut missing_cfg = config();
         missing_cfg.api_key.clear();
         missing_cfg.model.clear();
@@ -1058,30 +1074,45 @@ mod tests {
         );
         assert!(http.calls.lock().unwrap().is_empty());
 
-        let mut passive_cfg = config();
-        passive_cfg.health_check_mode = "passive".to_string();
-        let http = FakeHttp::new(vec![]);
-        let client = QuestionClient::with_http(passive_cfg, http.clone(), 0);
-        assert_eq!(
-            client.health_check(),
-            (
-                true,
-                "已跳过 /models 探活（health_check_mode=passive）".to_string()
-            )
-        );
-        assert!(http.calls.lock().unwrap().is_empty());
-
-        for status in [404u16, 405u16] {
-            let http = FakeHttp::new(vec![Ok(HttpResponse {
-                status,
-                body: String::new(),
-                retry_after: None,
-            })]);
-            let client = QuestionClient::with_http(config(), http, 0);
-            let (ok, msg) = client.health_check();
-            assert!(!ok);
-            assert!(msg.contains("passive"), "status={status}, msg={msg}");
+        for status in [401, 403, 404, 405, 429, 500] {
+            for base in [
+                crate::config::DEEPSEEK_URL,
+                "https://api.deepseek.com/v1/",
+                "https://example.org/v1",
+            ] {
+                let http = FakeHttp::new(vec![Ok(HttpResponse {
+                    status,
+                    body: String::new(),
+                    retry_after: None,
+                })]);
+                let cfg = Config {
+                    base_url: base.into(),
+                    ..config()
+                };
+                let client = QuestionClient::with_http(cfg, http, 0);
+                assert_eq!(
+                    client.health_check().0,
+                    base.contains("example.org") && matches!(status, 404 | 405)
+                );
+            }
         }
+    }
+
+    #[test]
+    fn discovers_unique_model_ids_without_a_selected_model() {
+        let cfg = Config {
+            model: String::new(),
+            ..config()
+        };
+        let http = FakeHttp::new(vec![
+            ok_json(r#"{"data":[{"id":" a "},{"id":"a"},{"id":""},{},{"id":"b"}]}"#),
+            ok_json("{}"),
+            ok_json(r#"{"data":[]}"#),
+        ]);
+        let client = QuestionClient::with_http(cfg, http, 0);
+        assert_eq!(client.discover_models().unwrap().unwrap(), ["a", "b"]);
+        assert!(client.discover_models().is_err());
+        assert!(client.discover_models().is_err());
     }
 
     #[test]

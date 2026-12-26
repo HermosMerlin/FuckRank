@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+
 #[derive(Clone, PartialEq, serde::Serialize)]
 pub struct Config {
     pub api_key: String,
@@ -34,8 +36,6 @@ pub struct Config {
     pub clipboard_watch_enabled: bool,
     /// 新增：剪贴板监听轮询间隔（毫秒）。
     pub clipboard_watch_interval_ms: u64,
-    /// 健康检查模式："models"（请求 /models）或 "passive"（跳过探活）。
-    pub health_check_mode: String,
     /// 新增：是否启用 Ctrl+Shift+V 截屏 OCR 模式。
     pub ocr_enabled: bool,
     /// 新增：DeepSeek 官方 OCR API 基础地址。
@@ -76,7 +76,6 @@ impl std::fmt::Debug for Config {
                 "clipboard_watch_interval_ms",
                 &self.clipboard_watch_interval_ms,
             )
-            .field("health_check_mode", &self.health_check_mode)
             .field("ocr_enabled", &self.ocr_enabled)
             .field("ocr_base_url", &self.ocr_base_url)
             .field("ocr_api_key", &masked_ocr_key)
@@ -88,7 +87,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             api_key: String::new(),
-            base_url: String::new(),
+            base_url: DEEPSEEK_URL.into(),
             model: String::new(),
             typing_delay_ms: 300,
             typing_jitter: true,
@@ -103,7 +102,6 @@ impl Default for Config {
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
-            health_check_mode: "models".to_string(),
             ocr_enabled: true,
             ocr_base_url: "https://api.deepseek.com".to_string(),
             ocr_api_key: String::new(),
@@ -138,7 +136,7 @@ impl Config {
     pub fn default_value() -> Value {
         json!({
             "api_key": "",
-            "base_url": "",
+            "base_url": DEEPSEEK_URL,
             "model": "",
             "typing_delay_ms": 300,
             "typing_jitter": true,
@@ -153,7 +151,6 @@ impl Config {
             "typing_mode": "manual",
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
-            "health_check_mode": "models",
             "ocr_enabled": true,
             "ocr_base_url": "https://api.deepseek.com",
             "ocr_api_key": "",
@@ -207,7 +204,6 @@ impl Config {
         let mut data = data.unwrap_or_else(Self::default_value);
 
         // 向后兼容：
-        // - 补齐新增字段（answer_language / 剪贴板监听 / health_check_mode）；
         // - 移除已废弃字段（system_prompt / clipboard_watch_process_existing）。
         if let Value::Object(map) = &mut data {
             let template = Self::default_value();
@@ -216,7 +212,6 @@ impl Config {
                 "answer_language",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
-                "health_check_mode",
                 "ocr_enabled",
                 "ocr_base_url",
                 "ocr_api_key",
@@ -228,7 +223,11 @@ impl Config {
                     }
                 }
             }
-            for key in ["system_prompt", "clipboard_watch_process_existing"] {
+            for key in [
+                "health_check_mode",
+                "system_prompt",
+                "clipboard_watch_process_existing",
+            ] {
                 if map.remove(key).is_some() {
                     changed = true;
                 }
@@ -269,7 +268,18 @@ impl Config {
 
         Config {
             api_key: get_str(v, "api_key", &d.api_key).trim().to_string(),
-            base_url: get_str(v, "base_url", &d.base_url).trim().to_string(),
+            // 旧配置若只写了密钥，不能将它自动交给新默认服务商。
+            base_url: get_str(
+                v,
+                "base_url",
+                if get_str(v, "api_key", "").trim().is_empty() {
+                    DEEPSEEK_URL
+                } else {
+                    ""
+                },
+            )
+            .trim()
+            .to_string(),
             model: get_str(v, "model", &d.model).trim().to_string(),
             typing_delay_ms: get_u64(v, "typing_delay_ms", d.typing_delay_ms).min(5000),
             typing_jitter: get_bool(v, "typing_jitter", d.typing_jitter),
@@ -304,12 +314,6 @@ impl Config {
                 d.clipboard_watch_interval_ms,
             )
             .max(100),
-            health_check_mode: normalize_enum(
-                "health_check_mode",
-                get_str(v, "health_check_mode", &d.health_check_mode),
-                &["models", "passive"],
-                &d.health_check_mode,
-            ),
             ocr_enabled: get_bool(v, "ocr_enabled", d.ocr_enabled),
             ocr_base_url: get_str(v, "ocr_base_url", &d.ocr_base_url)
                 .trim()
@@ -321,6 +325,12 @@ impl Config {
     /// 统一去掉末尾 `/`，与 Python `config.base_url.rstrip("/")` 一致。
     pub fn api_base(&self) -> String {
         self.base_url.trim_end_matches('/').to_string()
+    }
+
+    pub fn is_deepseek(&self) -> bool {
+        let base = self.base_url.trim_end_matches('/');
+        base.eq_ignore_ascii_case(DEEPSEEK_URL)
+            || base.eq_ignore_ascii_case("https://api.deepseek.com/v1")
     }
 
     /// 返回 OCR 使用的 API Key；未单独配置 `ocr_api_key` 时回退到 `api_key`。
@@ -418,7 +428,7 @@ mod tests {
         let path = dir.path().join("config.json");
         write(&path, "{}");
         let cfg = Config::load(&path);
-        assert_eq!(cfg.base_url, "");
+        assert_eq!(cfg.base_url, DEEPSEEK_URL);
         assert_eq!(cfg.model, "");
         assert_eq!(cfg.typing_mode, "manual");
         assert_eq!(cfg.typing_delay_ms, 300);
@@ -427,7 +437,6 @@ mod tests {
         assert_eq!(cfg.answer_language, "C++");
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
-        assert_eq!(cfg.health_check_mode, "models");
         assert!(cfg.ocr_enabled);
         assert_eq!(cfg.ocr_base_url, "https://api.deepseek.com");
         assert_eq!(cfg.ocr_api_key, "");
@@ -450,7 +459,6 @@ mod tests {
                 "typing_jitter_range_ms": 10,
                 "clipboard_watch_enabled": true,
                 "clipboard_watch_interval_ms": 800,
-                "health_check_mode": "passive",
                 "ocr_enabled": false,
                 "ocr_base_url": "https://ocr.example.com",
                 "ocr_api_key": "sk-ocr"
@@ -465,7 +473,6 @@ mod tests {
         assert_eq!(cfg.typing_delay_ms, 50);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 800);
-        assert_eq!(cfg.health_check_mode, "passive");
         assert!(!cfg.ocr_enabled);
         assert_eq!(cfg.ocr_base_url, "https://ocr.example.com");
         assert_eq!(cfg.ocr_api_key, "sk-ocr");
@@ -509,7 +516,6 @@ mod tests {
             "answer_language",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
-            "health_check_mode",
             "ocr_enabled",
             "ocr_base_url",
             "ocr_api_key",
@@ -550,7 +556,7 @@ mod tests {
         let path = dir.path().join("config.json");
         write(
             &path,
-            r#"{"api_key": "sk-keep", "typing_mode": "auto", "system_prompt": "old prompt", "clipboard_watch_process_existing": true}"#,
+            r#"{"health_check_mode":"passive","api_key": "sk-keep", "typing_mode": "auto", "system_prompt": "old prompt", "clipboard_watch_process_existing": true}"#,
         );
         let cfg = Config::load(&path);
 
@@ -561,6 +567,8 @@ mod tests {
         let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(data["answer_language"], "C++");
         assert_eq!(cfg.answer_language, "C++");
+        assert!(data.get("health_check_mode").is_none());
+        assert!(cfg.base_url.is_empty());
         assert!(data.get("system_prompt").is_none(), "废弃字段应被移除");
         assert!(
             data.get("clipboard_watch_process_existing").is_none(),
@@ -570,8 +578,6 @@ mod tests {
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
-        assert_eq!(data["health_check_mode"], "models");
-        assert_eq!(cfg.health_check_mode, "models");
         assert_eq!(data["ocr_enabled"], true);
         assert_eq!(data["ocr_base_url"], "https://api.deepseek.com");
         assert_eq!(data["ocr_api_key"], "");
@@ -595,7 +601,6 @@ mod tests {
             "model": "  gpt-4o ",
             "typing_mode": "  AUTO ",
             "output_mode": "  RAW ",
-            "health_check_mode": " PASSIVE ",
             "long_pause_chance": 2.5,
             "long_pause_min_ms": 150000,
             "long_pause_max_ms": 5000,
@@ -609,7 +614,6 @@ mod tests {
         assert_eq!(cfg.model, "gpt-4o");
         assert_eq!(cfg.typing_mode, "auto");
         assert_eq!(cfg.output_mode, "raw");
-        assert_eq!(cfg.health_check_mode, "passive");
         assert_eq!(cfg.long_pause_chance, 1.0);
         assert_eq!(cfg.long_pause_min_ms, 5000);
         assert_eq!(cfg.long_pause_max_ms, 120_000);
@@ -620,13 +624,11 @@ mod tests {
         let invalid = json!({
             "typing_mode": "bogus",
             "output_mode": "fancy",
-            "health_check_mode": "unknown",
             "long_pause_chance": -0.4
         });
         let cfg2 = Config::from_value(&invalid);
         assert_eq!(cfg2.typing_mode, "manual");
         assert_eq!(cfg2.output_mode, "optimized");
-        assert_eq!(cfg2.health_check_mode, "models");
         assert_eq!(cfg2.long_pause_chance, 0.0);
     }
 

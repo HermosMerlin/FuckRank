@@ -1,6 +1,6 @@
 //! Slint 设置窗口按需创建。窗口线程独占界面对象，其他线程只投递事件。
 
-use crate::config::Config;
+use crate::config::{Config, DEEPSEEK_URL};
 use crate::question_client::QuestionClient;
 use crate::state::{State, PANEL, PAUSED};
 use crate::tasks::{TrayCmd, WorkerTask};
@@ -165,7 +165,16 @@ fn fill(ui: &SettingsWindow, c: &Config) {
     ui.set_endpoint(c.base_url.as_str().into());
     ui.set_api_key(c.api_key.as_str().into());
     ui.set_model(c.model.as_str().into());
-    ui.set_passive(c.health_check_mode == "passive");
+    ui.set_custom(!c.is_deepseek() && (!c.base_url.is_empty() || !c.api_key.is_empty()));
+    if !ui.get_custom() && c.base_url.is_empty() {
+        ui.set_endpoint(DEEPSEEK_URL.into());
+    }
+    ui.set_revision(ui.get_revision().wrapping_add(1));
+    ui.set_models(Default::default());
+    ui.set_probe_status("".into());
+    ui.set_manual_id(false);
+    ui.set_probe_error(false);
+    ui.set_testing(false);
     ui.set_language(c.answer_language.as_str().into());
     ui.set_automatic(c.typing_mode == "auto");
     ui.set_optimized(c.output_mode == "optimized");
@@ -209,12 +218,12 @@ fn connection(ui: &SettingsWindow, c: &mut Config) -> Result<(), String> {
     if c.api_key.is_empty() || c.model.is_empty() {
         return Err("请填写 API 密钥和模型名称".into());
     }
-    c.health_check_mode = if ui.get_passive() {
-        "passive"
-    } else {
-        "models"
+    if ui.get_testing() {
+        return Err("请等待模型检测完成".into());
     }
-    .into();
+    if ui.get_probe_error() {
+        return Err("请检查模型连接并重新测试".into());
+    }
     Ok(())
 }
 
@@ -279,44 +288,66 @@ fn read_form(ui: &SettingsWindow, mut c: Config) -> Result<Config, String> {
     Ok(c)
 }
 
-fn test_connection(ui: &SettingsWindow) {
-    let mut config = Config::default();
-    if let Err(e) = connection(ui, &mut config) {
-        message(ui, true, &e);
+fn strings(items: &[String]) -> slint::ModelRc<slint::SharedString> {
+    let rows = items.iter().map(|s| s.as_str().into()).collect::<Vec<_>>();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+fn lookup(ui: &SettingsWindow, timer: &slint::Timer, immediate: bool) {
+    timer.stop();
+    let revision = ui.get_revision().wrapping_add(1);
+    ui.set_revision(revision);
+    ui.set_models(Default::default());
+    ui.set_manual_id(false);
+    ui.set_testing(false);
+    ui.set_probe_error(false);
+    ui.set_probe_status("".into());
+    if !immediate && ui.get_api_key().trim().is_empty() {
         return;
     }
-    // 手动测试必须实际访问 /models，不能把被动模式的本地校验当成联网成功。
-    config.health_check_mode = "models".into();
     ui.set_testing(true);
-    message(ui, false, "正在连接 /models …");
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let start = Instant::now();
-        let (ok, detail) = QuestionClient::new(config.clone()).health_check();
-        let elapsed = start.elapsed().as_millis();
-        if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
+    timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(if immediate {0} else {700}), move || {
+        let Some(ui) = weak.upgrade() else {return};
+        if revision != ui.get_revision() {return;}
+        let config = Config {
+            base_url: ui.get_endpoint().trim().to_owned(),
+            api_key: ui.get_api_key().trim().to_owned(),
+            ..Config::default()
+        };
+        if let Err(e) = validate_url(&config.base_url, "API 地址") {
             ui.set_testing(false);
-            if ui.get_endpoint().trim() != config.base_url
-                || ui.get_api_key().trim() != config.api_key
-            {
-                message(&ui, false, "连接参数已改变，请重新测试");
-            } else if ok {
-                message(
-                    &ui,
-                    false,
-                    &format!("连接成功 · {elapsed} ms · 未验证具体模型的调用权限"),
-                );
-            } else {
-                let text = if detail.starts_with("API 检查失败") {
-                    "请求失败，请检查地址与网络"
-                } else {
-                    &detail
-                };
-                message(&ui, true, text);
-            }
-        }) {
-            log::warn!("返回连接测试结果失败：{e}");
+            ui.set_probe_error(true);
+            ui.set_probe_status(e.into());
+            return;
         }
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = QuestionClient::new(config).discover_models();
+            let elapsed = start.elapsed().as_millis();
+            if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
+                if revision != ui.get_revision() {return;}
+                ui.set_testing(false);
+                match result {
+                    Ok(Some(ids)) => {
+                        let selected = ui.get_model();
+                        let chosen = ids.iter().find(|s| s.as_str() == selected.as_str()).unwrap_or(&ids[0]);
+                        ui.set_model(chosen.as_str().into());
+                        ui.set_models(strings(&ids));
+                        ui.set_probe_status(format!("连接成功  ·  {elapsed} ms  ·  已获取 {} 个模型，未验证调用权限", ids.len()).into());
+                    }
+                    Ok(None) => {
+                        ui.set_manual_id(true);
+                        ui.set_probe_status("网关不支持 /models，请手动输入模型 ID。密钥和模型权限尚未验证。".into());
+                    }
+                    Err(e) => {
+                        ui.set_probe_error(true);
+                        ui.set_probe_status(e.into());
+                    }
+                }
+            }) { log::warn!("返回连接测试结果失败：{e}"); }
+        });
     });
 }
 
@@ -327,6 +358,7 @@ fn create_window(
     page: i32,
 ) -> Result<SettingsWindow, slint::PlatformError> {
     let ui = SettingsWindow::new()?;
+    ui.set_deepseek_url(DEEPSEEK_URL.into());
     let config = &shared.config;
     fill(&ui, config);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -384,9 +416,10 @@ fn create_window(
         }
     });
     let weak = ui.as_weak();
-    ui.on_test(move || {
+    let timer = slint::Timer::default();
+    ui.on_lookup(move |immediate| {
         if let Some(ui) = weak.upgrade() {
-            test_connection(&ui);
+            lookup(&ui, &timer, immediate);
         }
     });
     let weak = ui.as_weak();
@@ -431,7 +464,7 @@ mod tests {
             let n = stream.read(&mut bytes).unwrap();
             assert!(bytes[..n].starts_with(b"GET /v1/models "));
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"gpt-4.1-mini\"}]}")
                 .unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
@@ -439,7 +472,6 @@ mod tests {
         let cfg = Config {
             api_key: "fixture-only".into(),
             base_url: endpoint,
-            health_check_mode: "passive".into(),
             model: "gpt-4.1-mini".into(),
             ..Config::default()
         };
@@ -487,7 +519,7 @@ mod tests {
             ui.invoke_save(false);
             assert!(!ui.get_failed());
             ui.invoke_toggle_pause();
-            ui.invoke_test();
+            ui.invoke_lookup(true);
             done.send(()).unwrap();
         })
         .unwrap();
@@ -501,7 +533,7 @@ mod tests {
                 if !ui.get_testing() {
                     ui.window()
                         .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-                    tx.send(ui.get_message().contains("连接成功")).unwrap();
+                    tx.send(ui.get_probe_status().contains("连接成功")).unwrap();
                 }
             })
             .unwrap();
