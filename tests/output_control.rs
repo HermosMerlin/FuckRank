@@ -3,8 +3,9 @@
 //! 用不可调用的假 HTTP 层，确保终止路径绝不会发起网络请求。
 
 use crossbeam_channel::unbounded;
-use fuckrank::ai::{AIClient, HttpClient, HttpError, HttpResponse};
 use fuckrank::config::Config;
+use fuckrank::http::{HttpClient, HttpError, HttpResponse};
+use fuckrank::question_client::QuestionClient;
 use fuckrank::state::{State, StateMachine};
 use fuckrank::tasks::{TrayCmd, WorkerTask};
 use fuckrank::worker::{self, Shared};
@@ -51,12 +52,12 @@ fn start_worker_with(http: Arc<dyn HttpClient>, typing_mode: &str) -> Fixture {
         typing_mode: typing_mode.to_string(),
         ..Config::default()
     };
-    let ai = Arc::new(AIClient::with_http(config.clone(), http, 0));
+    let client = Arc::new(QuestionClient::with_http(config.clone(), http, 0));
     let shared = Arc::new(Shared::new(
         config,
         sm.clone(),
         tray_tx,
-        ai,
+        client,
         Arc::new(Mutex::new(String::new())),
         Arc::new(AtomicBool::new(true)),
     ));

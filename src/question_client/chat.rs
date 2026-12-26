@@ -1,13 +1,12 @@
-//! AI 客户端 —— 对应 main.py 的 `AIClient`，并新增题目分类（剪贴板监听用）。
-//!
-//! HTTP 层通过 [`HttpClient`] 抽象，默认实现用 `ureq`；测试可注入假客户端，
-//! 从而在不联网的情况下验证重试、响应解析与分类。
+//! 题目提取、分类、作答和对话服务探活。
 
+use super::QuestionClient;
 use crate::answer::FillQuestion;
 use crate::config::Config;
+use crate::http::{format_api_error, HttpError, HttpResponse};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
@@ -69,195 +68,7 @@ impl QuestionClass {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub body: String,
-    pub retry_after: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub enum HttpError {
-    Timeout,
-    Connection(String),
-    Other(String),
-}
-
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            HttpError::Timeout => write!(f, "API 连接超时"),
-            HttpError::Connection(e) => {
-                write!(f, "无法连接到 API 服务器，请检查网络或 base_url: {e}")
-            }
-            HttpError::Other(e) => write!(f, "HTTP 请求失败: {e}"),
-        }
-    }
-}
-
-/// 可注入的 HTTP 层。`body` 为 `None` 表示 GET。
-pub trait HttpClient: Send + Sync {
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        body: Option<&str>,
-        connect_timeout_secs: u64,
-        read_timeout_secs: u64,
-    ) -> Result<HttpResponse, HttpError>;
-
-    /// 发送二进制 POST 请求（例如 OCR multipart 上传）。
-    fn post_bytes(
-        &self,
-        _url: &str,
-        _headers: &[(String, String)],
-        _body: &[u8],
-        _connect_timeout_secs: u64,
-        _read_timeout_secs: u64,
-    ) -> Result<HttpResponse, HttpError> {
-        Err(HttpError::Other("当前 HttpClient 不支持二进制请求".into()))
-    }
-}
-
-/// 默认 `ureq` 实现，复用持久连接池与 TLS 会话。
-pub struct UreqClient {
-    agent: ureq::Agent,
-}
-
-impl UreqClient {
-    pub fn new() -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .build();
-        Self { agent }
-    }
-}
-
-impl Default for UreqClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HttpClient for UreqClient {
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        body: Option<&str>,
-        connect_timeout_secs: u64,
-        read_timeout_secs: u64,
-    ) -> Result<HttpResponse, HttpError> {
-        let mut req = if method.eq_ignore_ascii_case("GET") {
-            self.agent.get(url)
-        } else {
-            self.agent.post(url)
-        };
-        req = req.timeout(Duration::from_secs(
-            connect_timeout_secs.saturating_add(read_timeout_secs),
-        ));
-        for (key, value) in headers {
-            req = req.set(key, value);
-        }
-
-        let result = match body {
-            Some(data) => req.send_string(data),
-            None => req.call(),
-        };
-
-        map_ureq_result(result)
-    }
-
-    fn post_bytes(
-        &self,
-        url: &str,
-        headers: &[(String, String)],
-        body: &[u8],
-        connect_timeout_secs: u64,
-        read_timeout_secs: u64,
-    ) -> Result<HttpResponse, HttpError> {
-        let mut req = self.agent.post(url).timeout(Duration::from_secs(
-            connect_timeout_secs.saturating_add(read_timeout_secs),
-        ));
-        for (key, value) in headers {
-            req = req.set(key, value);
-        }
-        map_ureq_result(req.send_bytes(body))
-    }
-}
-
-fn map_ureq_result(result: Result<ureq::Response, ureq::Error>) -> Result<HttpResponse, HttpError> {
-    match result {
-        Ok(resp) => to_response(resp),
-        // ureq 把 4xx/5xx 也当作 Err(Status)，这里统一转成正常响应交给上层判断。
-        Err(ureq::Error::Status(_, resp)) => to_response(resp),
-        Err(ureq::Error::Transport(t)) => {
-            let text = t.to_string();
-            let lower = text.to_ascii_lowercase();
-            match t.kind() {
-                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
-                    Err(HttpError::Connection(text))
-                }
-                _ if lower.contains("timed out") || lower.contains("timeout") => {
-                    Err(HttpError::Timeout)
-                }
-                _ if lower.contains("connection")
-                    || lower.contains("dns")
-                    || lower.contains("refused")
-                    || lower.contains("resolve") =>
-                {
-                    Err(HttpError::Connection(text))
-                }
-                _ => Err(HttpError::Other(text)),
-            }
-        }
-    }
-}
-
-fn to_response(resp: ureq::Response) -> Result<HttpResponse, HttpError> {
-    let status = resp.status();
-    let retry_after = resp
-        .header("retry-after")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let body = resp
-        .into_string()
-        .map_err(|e| HttpError::Connection(format!("读取响应体失败: {e}")))?;
-    Ok(HttpResponse {
-        status,
-        body,
-        retry_after,
-    })
-}
-
-pub struct AIClient {
-    config: Config,
-    base_url: String,
-    http: Arc<dyn HttpClient>,
-    /// 重试基础退避（毫秒）。测试里可设为 0。
-    retry_base_delay_ms: u64,
-}
-
-impl AIClient {
-    pub fn new(config: Config) -> Self {
-        Self::with_http(config, Arc::new(UreqClient::new()), 1000)
-    }
-
-    pub fn with_http(config: Config, http: Arc<dyn HttpClient>, retry_base_delay_ms: u64) -> Self {
-        let base_url = config.api_base();
-        Self {
-            config,
-            base_url,
-            http,
-            retry_base_delay_ms,
-        }
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
+impl QuestionClient {
     /// 发送非流式请求，返回清洗后的纯文本。
     pub fn ask(&self, question: &str) -> Result<String, String> {
         let payload = match FillQuestion::detect(question) {
@@ -318,7 +129,11 @@ impl AIClient {
 
         let resp = self.send_chat_request(&url, payload)?;
         if resp.status != 200 {
-            return Err(format_api_error("题目分类请求失败", resp.status, &resp.body));
+            return Err(format_api_error(
+                "题目分类请求失败",
+                resp.status,
+                &resp.body,
+            ));
         }
         let data: Value = serde_json::from_str(&resp.body)
             .map_err(|e| format!("题目分类返回内容不是合法 JSON: {e}"))?;
@@ -334,61 +149,6 @@ impl AIClient {
         Ok(parse_classification(&content))
     }
 
-    /// 调用 DeepSeek 官方 OCR API（`/v1/tools/ocr`）识别图片中的文字。
-    pub fn ocr_image(&self, png: &[u8]) -> Result<String, String> {
-        let key = self.config.ocr_key();
-        if key.is_empty() {
-            return Err("OCR 缺少 api_key（ocr_api_key / api_key）".to_string());
-        }
-
-        let url = ocr_url(&self.config.ocr_base_url);
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let boundary = format!("----fuckRankBoundary{millis}{:x}", rand::random::<u64>());
-        let body = build_multipart(&boundary, "text_recognition", "screen.png", "image/png", png);
-        let headers = vec![
-            ("Authorization".to_string(), format!("Bearer {key}")),
-            (
-                "Content-Type".to_string(),
-                format!("multipart/form-data; boundary={boundary}"),
-            ),
-        ];
-
-        let resp = self
-            .http
-            .post_bytes(&url, &headers, &body, 10, 180)
-            .map_err(|e| e.to_string())?;
-        if resp.status != 200 {
-            return Err(format_api_error("OCR 请求失败", resp.status, &resp.body));
-        }
-
-        let data: Value = serde_json::from_str(&resp.body)
-            .map_err(|e| format!("OCR 返回内容不是合法 JSON: {e}"))?;
-        let pages = data
-            .get("pages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "OCR 返回缺少 pages 字段".to_string())?;
-
-        let mut parts = Vec::with_capacity(pages.len());
-        for (idx, page) in pages.iter().enumerate() {
-            if page.get("finish_reason").and_then(Value::as_str) == Some("length") {
-                log::warn!("OCR 第 {} 页因长度上限被截断", idx + 1);
-            }
-            if let Some(text) = page.get("text").and_then(Value::as_str) {
-                parts.push(text);
-            }
-        }
-        let cleaned = clean_ocr_text(&parts.join("\n"));
-        log::info!(
-            "OCR 识别完成: {} 页，{} 字符",
-            pages.len(),
-            cleaned.chars().count()
-        );
-        Ok(cleaned)
-    }
-
     /// 从整屏 OCR 文字中筛选出当前正在作答的题目正文。
     pub fn extract_question(&self, ocr_text: &str) -> Result<Option<String>, String> {
         let payload = build_chat_payload(&self.config, ocr_text, EXTRACT_PROMPT, 0.0);
@@ -396,7 +156,11 @@ impl AIClient {
 
         let resp = self.send_chat_request(&url, payload)?;
         if resp.status != 200 {
-            return Err(format_api_error("题目提取请求失败", resp.status, &resp.body));
+            return Err(format_api_error(
+                "题目提取请求失败",
+                resp.status,
+                &resp.body,
+            ));
         }
         let data: Value = serde_json::from_str(&resp.body)
             .map_err(|e| format!("题目提取返回内容不是合法 JSON: {e}"))?;
@@ -532,98 +296,6 @@ fn backoff_delay_ms(base_delay_ms: u64, attempt: u32, retry_after: Option<u64>) 
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    if max_chars <= 3 {
-        return s.chars().take(max_chars).collect();
-    }
-    let prefix: String = s.chars().take(max_chars - 3).collect();
-    format!("{prefix}...")
-}
-
-fn format_api_error(prefix: &str, status: u16, body: &str) -> String {
-    const MAX_ERROR_DETAIL_CHARS: usize = 200;
-    let parsed_msg = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        });
-    let raw_detail = parsed_msg
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| body.trim());
-    if raw_detail.is_empty() {
-        format!("{prefix}: 状态码 {status}")
-    } else {
-        let detail = truncate_chars(raw_detail, MAX_ERROR_DETAIL_CHARS);
-        format!("{prefix}: 状态码 {status} ({detail})")
-    }
-}
-
-/// 拼装 DeepSeek 官方 OCR 端点，兼容 base_url 是否带 `/v1` 或末尾 `/`。
-pub fn ocr_url(base: &str) -> String {
-    let trimmed = base.trim().trim_end_matches('/');
-    if trimmed.ends_with("/v1") {
-        format!("{trimmed}/tools/ocr")
-    } else {
-        format!("{trimmed}/v1/tools/ocr")
-    }
-}
-
-/// 构造官方 OCR 接口要求的 `multipart/form-data` 请求体（仅含 `purpose` 与 `file`）。
-fn build_multipart(
-    boundary: &str,
-    purpose: &str,
-    filename: &str,
-    content_type: &str,
-    data: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(data.len() + 256);
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\n\
-             Content-Disposition: form-data; name=\"purpose\"\r\n\r\n\
-             {purpose}\r\n\
-             --{boundary}\r\n\
-             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
-             Content-Type: {content_type}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(data);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-fn ocr_det_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]det[|｜]>.*?<[|｜]/det[|｜]>").unwrap())
-}
-
-fn ocr_ref_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]ref[|｜]>.*?<[|｜]/ref[|｜]>").unwrap())
-}
-
-fn ocr_special_tag_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<[|｜][^>]*?[|｜]>").unwrap())
-}
-
-/// 清理 OCR 返回文本中的坐标/引用块与特殊标记。
-pub fn clean_ocr_text(raw: &str) -> String {
-    let without_det = ocr_det_block_re().replace_all(raw, "");
-    let without_ref = ocr_ref_block_re().replace_all(&without_det, "");
-    let without_tags = ocr_special_tag_re().replace_all(&without_ref, "");
-    without_tags.trim().to_string()
-}
-
 /// 解析筛选题目模型的输出；无题返回 `None`。
 pub fn parse_extracted_question(raw: &str) -> Option<String> {
     let stripped = strip_think(raw);
@@ -637,7 +309,8 @@ pub fn parse_extracted_question(raw: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())?;
     let normalized: String = first.nfkc().collect();
-    let cleaned_first = normalized.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+    let cleaned_first =
+        normalized.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
     if cleaned_first.to_ascii_uppercase().starts_with("[[NO]]") {
         return None;
     }
@@ -774,7 +447,9 @@ fn think_unclosed_re() -> &'static Regex {
 
 fn first_fence_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^[ \t]*```[^\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*```[^\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$").unwrap()
+    })
 }
 
 fn fence_open_re() -> &'static Regex {
@@ -965,113 +640,8 @@ fn count_code_braces(text: &str) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::*;
     use super::*;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
-    fn config() -> Config {
-        Config {
-            api_key: "sk-test".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-4".to_string(),
-            typing_delay_ms: 80,
-            typing_jitter: true,
-            typing_jitter_range_ms: 20,
-            long_pause_enabled: false,
-            long_pause_chance: 0.0,
-            long_pause_min_ms: 3000,
-            long_pause_max_ms: 12000,
-            output_mode: "optimized".to_string(),
-            editor_auto_brace: false,
-            answer_language: "C++".to_string(),
-            typing_mode: "manual".to_string(),
-            clipboard_watch_enabled: false,
-            clipboard_watch_interval_ms: 1500,
-            health_check_mode: "models".to_string(),
-            ocr_enabled: true,
-            ocr_base_url: "https://api.deepseek.com".to_string(),
-            ocr_api_key: String::new(),
-        }
-    }
-
-    struct ByteCall {
-        url: String,
-        headers: Vec<(String, String)>,
-        #[allow(dead_code)]
-        body: Vec<u8>,
-    }
-
-    struct FakeHttp {
-        responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
-        calls: Mutex<Vec<(String, String, Option<String>)>>,
-        byte_calls: Mutex<Vec<ByteCall>>,
-    }
-
-    impl FakeHttp {
-        fn new(responses: Vec<Result<HttpResponse, HttpError>>) -> Arc<Self> {
-            Arc::new(Self {
-                responses: Mutex::new(responses.into()),
-                calls: Mutex::new(Vec::new()),
-                byte_calls: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl HttpClient for FakeHttp {
-        fn request(
-            &self,
-            method: &str,
-            url: &str,
-            _headers: &[(String, String)],
-            body: Option<&str>,
-            _connect_timeout_secs: u64,
-            _read_timeout_secs: u64,
-        ) -> Result<HttpResponse, HttpError> {
-            self.calls.lock().unwrap().push((
-                method.to_string(),
-                url.to_string(),
-                body.map(ToOwned::to_owned),
-            ));
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Err(HttpError::Other("no more fake responses".into())))
-        }
-
-        fn post_bytes(
-            &self,
-            url: &str,
-            headers: &[(String, String)],
-            body: &[u8],
-            _connect_timeout_secs: u64,
-            _read_timeout_secs: u64,
-        ) -> Result<HttpResponse, HttpError> {
-            self.byte_calls.lock().unwrap().push(ByteCall {
-                url: url.to_string(),
-                headers: headers.to_vec(),
-                body: body.to_vec(),
-            });
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Err(HttpError::Other("no more fake responses".into())))
-        }
-    }
-
-    fn ok_json(body: &str) -> Result<HttpResponse, HttpError> {
-        Ok(HttpResponse {
-            status: 200,
-            body: body.to_string(),
-            retry_after: None,
-        })
-    }
-
-    fn chat_body(content: &str) -> String {
-        json!({"choices": [{"message": {"content": content}}]}).to_string()
-    }
-
     #[test]
     fn sanitize_removes_markdown_fence() {
         let raw = "```c\nint main() {}\n```";
@@ -1085,7 +655,8 @@ mod tests {
             sanitize("```c#\nConsole.WriteLine();\n```"),
             "Console.WriteLine();"
         );
-        let with_prose = "下面是参考代码：\n```c++\nint a = 1;\n```\n说明完毕。\n```python\nprint(2)\n```";
+        let with_prose =
+            "下面是参考代码：\n```c++\nint a = 1;\n```\n说明完毕。\n```python\nprint(2)\n```";
         assert_eq!(sanitize(with_prose), "int a = 1;");
 
         let code_marker_with_fence = "[[code]]\n```cpp\nint main() {}\n```";
@@ -1121,11 +692,12 @@ mod tests {
             "int main() {}"
         );
 
-        let raw_body = "<think>推理</think>\n说明：\n```python\n    def f():\n        return 1\n}\n```";
+        let raw_body =
+            "<think>推理</think>\n说明：\n```python\n    def f():\n        return 1\n}\n```";
         let http = FakeHttp::new(vec![ok_json(&chat_body(raw_body))]);
         let mut cfg = config();
         cfg.output_mode = "raw".to_string();
-        let client = AIClient::with_http(cfg, http, 0);
+        let client = QuestionClient::with_http(cfg, http, 0);
         assert_eq!(
             client.ask("q").unwrap(),
             "    def f():\n        return 1\n}"
@@ -1225,7 +797,7 @@ mod tests {
         let http = FakeHttp::new(vec![ok_json(&chat_body("print('hi')"))]);
         let mut cfg = config();
         cfg.answer_language = "Python".to_string();
-        let client = AIClient::with_http(cfg, http.clone(), 0);
+        let client = QuestionClient::with_http(cfg, http.clone(), 0);
         let _ = client.ask("写一个程序");
         let calls = http.calls.lock().unwrap();
         let sent: Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
@@ -1241,7 +813,7 @@ mod tests {
             let http = FakeHttp::new(vec![ok_json(&chat_body(raw))]);
             let mut cfg = config();
             cfg.output_mode = mode.to_string();
-            let client = AIClient::with_http(cfg, http.clone(), 0);
+            let client = QuestionClient::with_http(cfg, http.clone(), 0);
             let question = "@@ istream& operator>>();\nfriend @@ operator<<();";
             let class = client.classify(question).unwrap();
             assert_eq!(class, QuestionClass::Fill);
@@ -1265,7 +837,7 @@ mod tests {
     #[test]
     fn fill_without_positions_never_asks_for_a_program() {
         let http = FakeHttp::new(vec![]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         let text = "程序填空题，请填空使下面代码满足题意。";
         assert_eq!(client.classify(text).unwrap(), QuestionClass::Unsupported);
         assert_eq!(client.ask(text).unwrap(), "[[UNSUPPORTED]]");
@@ -1275,7 +847,7 @@ mod tests {
     #[test]
     fn ask_success() {
         let http = FakeHttp::new(vec![ok_json(&chat_body("  int main() {}  "))]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         let result = client.ask("hello").unwrap();
         assert_eq!(result, "int main() {}");
         let calls = http.calls.lock().unwrap();
@@ -1290,7 +862,7 @@ mod tests {
     #[test]
     fn ask_empty_choices_errors() {
         let http = FakeHttp::new(vec![ok_json(r#"{"choices": []}"#)]);
-        let client = AIClient::with_http(config(), http, 0);
+        let client = QuestionClient::with_http(config(), http, 0);
         let err = client.ask("hello").unwrap_err();
         assert!(err.contains("空 choices"), "err={err}");
     }
@@ -1338,7 +910,7 @@ mod tests {
             ok_json(&classify_array),
             ok_json(&null_resp),
         ]);
-        let client = AIClient::with_http(config(), http, 0);
+        let client = QuestionClient::with_http(config(), http, 0);
         assert_eq!(client.ask("q").unwrap(), "int main() { return 0; }");
         assert_eq!(client.ask("q").unwrap(), "");
         assert_eq!(client.classify("q").unwrap(), QuestionClass::Code);
@@ -1355,7 +927,7 @@ mod tests {
             }),
             ok_json(&chat_body("int main() {}")),
         ]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         assert_eq!(client.ask("q").unwrap(), "int main() {}");
         assert_eq!(http.calls.lock().unwrap().len(), 2);
     }
@@ -1370,7 +942,7 @@ mod tests {
             });
             4
         ]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         let err = client.ask("q").unwrap_err();
         assert!(err.contains("503"), "err={err}");
         assert_eq!(http.calls.lock().unwrap().len(), 4);
@@ -1380,13 +952,13 @@ mod tests {
     fn retry_policy_handles_timeout_other_connection_and_retry_after() {
         // Timeout 最多重试 1 次（共 2 次请求）
         let timeout_http = FakeHttp::new(vec![Err(HttpError::Timeout), Err(HttpError::Timeout)]);
-        let client = AIClient::with_http(config(), timeout_http.clone(), 0);
+        let client = QuestionClient::with_http(config(), timeout_http.clone(), 0);
         assert!(client.ask("q").is_err());
         assert_eq!(timeout_http.calls.lock().unwrap().len(), 2);
 
         // Other 不重试（仅 1 次请求）
         let other_http = FakeHttp::new(vec![Err(HttpError::Other("bad tls".into()))]);
-        let client = AIClient::with_http(config(), other_http.clone(), 0);
+        let client = QuestionClient::with_http(config(), other_http.clone(), 0);
         let err = client.ask("q").unwrap_err();
         assert!(err.contains("bad tls"), "err={err}");
         assert_eq!(other_http.calls.lock().unwrap().len(), 1);
@@ -1398,7 +970,7 @@ mod tests {
             Err(HttpError::Connection("c3".into())),
             Err(HttpError::Connection("c4".into())),
         ]);
-        let client = AIClient::with_http(config(), conn_http.clone(), 0);
+        let client = QuestionClient::with_http(config(), conn_http.clone(), 0);
         assert!(client.ask("q").is_err());
         assert_eq!(conn_http.calls.lock().unwrap().len(), 4);
 
@@ -1413,7 +985,7 @@ mod tests {
             }),
             ok_json(&chat_body("int main() {}")),
         ]);
-        let client = AIClient::with_http(config(), rate_limited.clone(), 0);
+        let client = QuestionClient::with_http(config(), rate_limited.clone(), 0);
         assert_eq!(client.ask("q").unwrap(), "int main() {}");
         assert_eq!(rate_limited.calls.lock().unwrap().len(), 2);
     }
@@ -1434,7 +1006,7 @@ mod tests {
                 retry_after: None,
             }),
         ]);
-        let client = AIClient::with_http(config(), http, 0);
+        let client = QuestionClient::with_http(config(), http, 0);
 
         let err1 = client.ask("q").unwrap_err();
         assert!(err1.contains("404"), "err1={err1}");
@@ -1443,7 +1015,11 @@ mod tests {
         let err2 = client.classify("q").unwrap_err();
         assert!(err2.contains("403"), "err2={err2}");
         let detail = err2.split('(').nth(1).unwrap().trim_end_matches(')');
-        assert!(detail.chars().count() <= 200, "detail len={}", detail.chars().count());
+        assert!(
+            detail.chars().count() <= 200,
+            "detail len={}",
+            detail.chars().count()
+        );
     }
 
     #[test]
@@ -1451,8 +1027,9 @@ mod tests {
         let http = FakeHttp::new(vec![
             Ok(HttpResponse {
                 status: 400,
-                body: r#"{"error":{"message":"Unsupported parameter: Temperature is not supported"}}"#
-                    .to_string(),
+                body:
+                    r#"{"error":{"message":"Unsupported parameter: Temperature is not supported"}}"#
+                        .to_string(),
                 retry_after: None,
             }),
             ok_json(&chat_body("int main() {}")),
@@ -1462,7 +1039,7 @@ mod tests {
                 retry_after: None,
             }),
         ]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         assert_eq!(client.ask("q").unwrap(), "int main() {}");
 
         let err = client.ask("q").unwrap_err();
@@ -1479,7 +1056,7 @@ mod tests {
     #[test]
     fn health_check_ok_and_unauthorized() {
         let ok = FakeHttp::new(vec![ok_json("{}")]);
-        let client = AIClient::with_http(config(), ok, 0);
+        let client = QuestionClient::with_http(config(), ok, 0);
         assert_eq!(client.health_check(), (true, "API 连接正常".to_string()));
 
         let unauthorized = FakeHttp::new(vec![Ok(HttpResponse {
@@ -1487,7 +1064,7 @@ mod tests {
             body: String::new(),
             retry_after: None,
         })]);
-        let client = AIClient::with_http(config(), unauthorized, 0);
+        let client = QuestionClient::with_http(config(), unauthorized, 0);
         let (ok, msg) = client.health_check();
         assert!(!ok);
         assert_eq!(msg, "API Key 无效或已过期");
@@ -1496,11 +1073,11 @@ mod tests {
     #[test]
     fn health_check_timeout_and_connection() {
         let timeout = FakeHttp::new(vec![Err(HttpError::Timeout)]);
-        let client = AIClient::with_http(config(), timeout, 0);
+        let client = QuestionClient::with_http(config(), timeout, 0);
         assert_eq!(client.health_check(), (false, "API 连接超时".to_string()));
 
         let conn = FakeHttp::new(vec![Err(HttpError::Connection("refused".into()))]);
-        let client = AIClient::with_http(config(), conn, 0);
+        let client = QuestionClient::with_http(config(), conn, 0);
         let (ok, msg) = client.health_check();
         assert!(!ok);
         assert!(msg.contains("无法连接到 API 服务器"), "msg={msg}");
@@ -1512,17 +1089,20 @@ mod tests {
         missing_cfg.api_key.clear();
         missing_cfg.model.clear();
         let http = FakeHttp::new(vec![]);
-        let client = AIClient::with_http(missing_cfg, http.clone(), 0);
+        let client = QuestionClient::with_http(missing_cfg, http.clone(), 0);
         let (ok, msg) = client.health_check();
         assert!(!ok);
         assert!(msg.contains("配置缺少"), "msg={msg}");
-        assert!(msg.contains("api_key") && msg.contains("model"), "msg={msg}");
+        assert!(
+            msg.contains("api_key") && msg.contains("model"),
+            "msg={msg}"
+        );
         assert!(http.calls.lock().unwrap().is_empty());
 
         let mut passive_cfg = config();
         passive_cfg.health_check_mode = "passive".to_string();
         let http = FakeHttp::new(vec![]);
-        let client = AIClient::with_http(passive_cfg, http.clone(), 0);
+        let client = QuestionClient::with_http(passive_cfg, http.clone(), 0);
         assert_eq!(
             client.health_check(),
             (
@@ -1538,7 +1118,7 @@ mod tests {
                 body: String::new(),
                 retry_after: None,
             })]);
-            let client = AIClient::with_http(config(), http, 0);
+            let client = QuestionClient::with_http(config(), http, 0);
             let (ok, msg) = client.health_check();
             assert!(!ok);
             assert!(msg.contains("passive"), "status={status}, msg={msg}");
@@ -1577,7 +1157,10 @@ mod tests {
                 "分析如下：\n* `[[YES:BOOL]]` *\n补充说明",
                 QuestionClass::Boolean,
             ),
-            ("推理说明：\n[[NO]]\n[[YES:CODE]]", QuestionClass::NotQuestion),
+            (
+                "推理说明：\n[[NO]]\n[[YES:CODE]]",
+                QuestionClass::NotQuestion,
+            ),
             ("说明文字\n  [[YES:MULTI]]  ", QuestionClass::Unsupported),
         ];
         for (raw, expected) in cases {
@@ -1588,7 +1171,7 @@ mod tests {
     #[test]
     fn classify_sends_temperature_zero_and_parses() {
         let http = FakeHttp::new(vec![ok_json(&chat_body("[[YES:SINGLE]]"))]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         assert_eq!(
             client.classify("单选题 A.1 B.2").unwrap(),
             QuestionClass::Single
@@ -1609,45 +1192,6 @@ mod tests {
         assert!(QuestionClass::Boolean.should_answer());
         assert!(!QuestionClass::Unsupported.should_answer());
         assert!(!QuestionClass::NotQuestion.should_answer());
-    }
-
-    #[test]
-    fn ocr_url_normalizes_trailing_slash_and_v1() {
-        assert_eq!(
-            ocr_url("https://api.deepseek.com"),
-            "https://api.deepseek.com/v1/tools/ocr"
-        );
-        assert_eq!(
-            ocr_url("https://api.deepseek.com/"),
-            "https://api.deepseek.com/v1/tools/ocr"
-        );
-        assert_eq!(
-            ocr_url("https://api.deepseek.com/v1"),
-            "https://api.deepseek.com/v1/tools/ocr"
-        );
-        assert_eq!(
-            ocr_url("  https://api.deepseek.com/v1/  "),
-            "https://api.deepseek.com/v1/tools/ocr"
-        );
-    }
-
-    #[test]
-    fn build_multipart_contains_only_purpose_and_file() {
-        let png = [0x89u8, 0x50, 0x4E, 0x47];
-        let body = build_multipart("TESTBOUNDARY", "text_recognition", "screen.png", "image/png", &png);
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("--TESTBOUNDARY\r\n"));
-        assert!(text.contains("name=\"purpose\"\r\n\r\ntext_recognition\r\n"));
-        assert!(text.contains("name=\"file\"; filename=\"screen.png\"\r\nContent-Type: image/png\r\n\r\n"));
-        assert!(text.ends_with("\r\n--TESTBOUNDARY--\r\n"));
-        assert_eq!(text.matches("Content-Disposition:").count(), 2);
-        assert!(body.windows(png.len()).any(|w| w == png));
-    }
-
-    #[test]
-    fn clean_ocr_text_strips_det_blocks_and_tags() {
-        let raw = "  <|ref|>title<|/ref|><|det|>[[10,20,30,40]]<|/det|>题目：1+1=？\n<｜ref｜>text<｜/ref｜><｜det｜>[[1,2]]<｜/det｜>A. 2  ";
-        assert_eq!(clean_ocr_text(raw), "题目：1+1=？\nA. 2");
     }
 
     #[test]
@@ -1675,58 +1219,16 @@ mod tests {
     }
 
     #[test]
-    fn ocr_image_joins_pages_and_checks_key_and_status() {
-        let body = "\n\n".to_string()
-            + &json!({
-                "pages": [
-                    {"index": 0, "text": "<|det|>[[0]]<|/det|>第一页", "finish_reason": "stop"},
-                    {"index": 1, "text": "第二页", "finish_reason": "length"}
-                ]
-            })
-            .to_string();
-        let http = FakeHttp::new(vec![ok_json(&body)]);
-        let mut cfg = config();
-        cfg.ocr_api_key = "sk-ocr-only".to_string();
-        let client = AIClient::with_http(cfg, http.clone(), 0);
-        let text = client.ocr_image(b"\x89PNG").unwrap();
-        assert_eq!(text, "第一页\n第二页");
-
-        let byte_calls = http.byte_calls.lock().unwrap();
-        assert_eq!(byte_calls.len(), 1);
-        assert_eq!(byte_calls[0].url, "https://api.deepseek.com/v1/tools/ocr");
-        assert!(byte_calls[0]
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Authorization" && v == "Bearer sk-ocr-only"));
-        drop(byte_calls);
-
-        let err_http = FakeHttp::new(vec![Ok(HttpResponse {
-            status: 500,
-            body: r#"{"error":{"message":"ocr boom"}}"#.to_string(),
-            retry_after: None,
-        })]);
-        let client_err = AIClient::with_http(config(), err_http, 0);
-        let err = client_err.ocr_image(b"png").unwrap_err();
-        assert!(err.contains("500") && err.contains("ocr boom"), "err={err}");
-
-        let mut no_key_cfg = config();
-        no_key_cfg.api_key.clear();
-        no_key_cfg.ocr_api_key.clear();
-        let no_key_http = FakeHttp::new(vec![]);
-        let client_no_key = AIClient::with_http(no_key_cfg, no_key_http.clone(), 0);
-        assert!(client_no_key.ocr_image(b"png").is_err());
-        assert!(no_key_http.byte_calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn extract_question_uses_extract_prompt_and_returns_option() {
         let http = FakeHttp::new(vec![
             ok_json(&chat_body("单选题\nA. 1\nB. 2")),
             ok_json(&chat_body("[[NO]]")),
         ]);
-        let client = AIClient::with_http(config(), http.clone(), 0);
+        let client = QuestionClient::with_http(config(), http.clone(), 0);
         assert_eq!(
-            client.extract_question("导航 倒计时 单选题 A. 1 B. 2").unwrap(),
+            client
+                .extract_question("导航 倒计时 单选题 A. 1 B. 2")
+                .unwrap(),
             Some("单选题\nA. 1\nB. 2".to_string())
         );
         assert_eq!(client.extract_question("桌面图标").unwrap(), None);

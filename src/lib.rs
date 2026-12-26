@@ -5,7 +5,8 @@
 //!   - [`answer`]  ← core.py `Answer` / `AnswerKind` / `parse_answer`
 //!   - [`state`]   ← core.py `State` / `StateMachine`
 //!   - [`icon`]    ← core.py `IconRenderer`
-//!   - [`ai`]      ← main.py `AIClient`
+//!   - [`question_client`] ← 题目提取、分类、作答与 OCR
+//!   - [`http`] ← HTTP 传输层
 //!   - [`typer`]   ← main.py `Typer`
 //!   - [`clipboard`] ← main.py `safe_paste`
 //!   - [`tray`]    ← main.py `TrayManager`
@@ -22,8 +23,6 @@ pub mod state;
 pub mod tasks;
 
 #[cfg(windows)]
-pub mod ai;
-#[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
 pub mod clipboard;
@@ -32,7 +31,11 @@ pub mod clipboard_watch;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
+pub mod http;
+#[cfg(windows)]
 mod pta;
+#[cfg(windows)]
+pub mod question_client;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]

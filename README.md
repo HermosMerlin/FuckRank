@@ -172,7 +172,12 @@ cargo clippy --all-targets
 src/
 ├── main.rs / lib.rs
 ├── config.rs            配置加载与迁移
-├── ai.rs                提示词、API 客户端、题型分类
+├── http.rs              HTTP 传输与错误信息处理
+├── question_client.rs   题目客户端，共用配置与连接池
+├── question_client/
+│   ├── chat.rs          题目提取、分类、作答与探活
+│   ├── ocr.rs           图片上传、识别结果校验与标记清理
+│   └── test_support.rs  离线测试用的模拟客户端
 ├── answer.rs            答案标记解析
 ├── state.rs             状态机
 ├── icon.rs              托盘图标绘制

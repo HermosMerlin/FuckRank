@@ -4,9 +4,10 @@
 //! 用假截图函数与假 HTTP 层替代真实环境，因此测试不触碰桌面、不联网、不碰剪贴板。
 
 use crossbeam_channel::unbounded;
-use fuckrank::ai::{AIClient, HttpClient, HttpError, HttpResponse};
 use fuckrank::answer::AnswerKind;
 use fuckrank::config::Config;
+use fuckrank::http::{HttpClient, HttpError, HttpResponse};
+use fuckrank::question_client::QuestionClient;
 use fuckrank::state::{State, StateMachine};
 use fuckrank::tasks::{TrayCmd, WorkerTask};
 use fuckrank::worker::{self, Shared};
@@ -122,13 +123,13 @@ fn start_worker(
 
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
     let config = ocr_config();
-    let ai = Arc::new(AIClient::with_http(config.clone(), http, 0));
+    let client = Arc::new(QuestionClient::with_http(config.clone(), http, 0));
     let shared = Arc::new(
         Shared::new(
             config,
             sm.clone(),
             tray_tx,
-            ai,
+            client,
             Arc::new(Mutex::new(String::new())),
             Arc::new(AtomicBool::new(true)),
         )
@@ -211,9 +212,8 @@ fn ocr_no_question_returns_to_ready_without_calling_answer() {
 #[test]
 fn ocr_capture_failure_transitions_to_error() {
     let http = FakeOcrHttp::new("unused", "unused", "unused");
-    let (shared, sm, tx, _tray_rx, handle) = start_worker(http, State::Ready, || {
-        Err("GDI 截屏失败".to_string())
-    });
+    let (shared, sm, tx, _tray_rx, handle) =
+        start_worker(http, State::Ready, || Err("GDI 截屏失败".to_string()));
 
     tx.send(WorkerTask::OcrCapture).unwrap();
 
@@ -239,7 +239,10 @@ fn ocr_capture_ignored_when_not_ready() {
     std::thread::sleep(Duration::from_millis(100));
 
     assert_eq!(sm.state(), State::Requesting);
-    assert!(tray_rx.try_recv().is_err(), "非 READY 状态不应发送任何托盘命令");
+    assert!(
+        tray_rx.try_recv().is_err(),
+        "非 READY 状态不应发送任何托盘命令"
+    );
 
     tx.send(WorkerTask::Quit).unwrap();
     handle.join().unwrap();
@@ -252,8 +255,7 @@ fn ocr_code_answer_enters_manual_typing() {
         "编程题：输出 hello",
         "int main() { return 0; }",
     );
-    let (shared, sm, tx, _tray_rx, handle) =
-        start_worker(http, State::Ready, || Ok(vec![1, 2, 3]));
+    let (shared, sm, tx, _tray_rx, handle) = start_worker(http, State::Ready, || Ok(vec![1, 2, 3]));
 
     tx.send(WorkerTask::OcrCapture).unwrap();
 

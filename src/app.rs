@@ -1,9 +1,9 @@
 //! 应用入口 —— 对应 main.py 的 `App`。
 
-use crate::ai::AIClient;
 use crate::clipboard_watch;
 use crate::config::Config;
 use crate::hotkey;
+use crate::question_client::QuestionClient;
 use crate::state::{State, StateMachine};
 use crate::tasks::{TrayCmd, WorkerTask};
 use crate::tray;
@@ -61,12 +61,12 @@ pub fn run() -> Result<(), String> {
         })));
     }
 
-    let ai = Arc::new(AIClient::new(config.clone()));
+    let client = Arc::new(QuestionClient::new(config.clone()));
     let shared = Arc::new(Shared::new(
         config.clone(),
         sm.clone(),
         tray_tx.clone(),
-        ai.clone(),
+        client.clone(),
         last_clip.clone(),
         running.clone(),
     ));
@@ -163,7 +163,7 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
         }
 
         log::info!("正在检测 API...");
-        let (ok, message) = shared.ai.health_check();
+        let (ok, message) = shared.client.health_check();
         if !running.load(Ordering::SeqCst) {
             break;
         }

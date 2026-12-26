@@ -5,10 +5,10 @@
 //!   - HTTP 请求与自动输出各自在独立线程执行；
 //!   - 强制重置递增 epoch，令在途请求/输出作废，且不会阻塞新请求。
 
-use crate::ai::AIClient;
 use crate::answer::{parse_answer, Answer, AnswerKind, FillQuestion};
 use crate::clipboard::{paste_with_retry, PasteError};
 use crate::config::Config;
+use crate::question_client::QuestionClient;
 use crate::state::{State, StateMachine};
 use crate::tasks::{TrayCmd, WorkerTask};
 use crate::typer::{
@@ -44,7 +44,7 @@ pub struct Shared {
     pub config: Config,
     pub sm: Arc<StateMachine>,
     pub tray: Sender<TrayCmd>,
-    pub ai: Arc<AIClient>,
+    pub client: Arc<QuestionClient>,
     pub typer: Typer,
     pub last_clip: Arc<Mutex<String>>,
     pub running: Arc<AtomicBool>,
@@ -61,7 +61,7 @@ impl Shared {
         config: Config,
         sm: Arc<StateMachine>,
         tray: Sender<TrayCmd>,
-        ai: Arc<AIClient>,
+        client: Arc<QuestionClient>,
         last_clip: Arc<Mutex<String>>,
         running: Arc<AtomicBool>,
     ) -> Self {
@@ -70,7 +70,7 @@ impl Shared {
             config,
             sm,
             tray,
-            ai,
+            client,
             typer,
             last_clip,
             running,
@@ -281,7 +281,7 @@ impl Shared {
             return;
         }
 
-        let ocr_text = match self.ai.ocr_image(&png) {
+        let ocr_text = match self.client.ocr_image(&png) {
             Ok(text) => text,
             Err(e) => {
                 self.fail_request(epoch, &e);
@@ -297,11 +297,14 @@ impl Shared {
             return;
         }
 
-        match self.ai.extract_question(&ocr_text) {
+        match self.client.extract_question(&ocr_text) {
             Ok(Some(question)) => {
                 if self
                     .with_epoch(epoch, || {
-                        log::info!("已从屏幕提取题目（{} 字符），开始生成答案", question.chars().count());
+                        log::info!(
+                            "已从屏幕提取题目（{} 字符），开始生成答案",
+                            question.chars().count()
+                        );
                     })
                     .is_none()
                 {
@@ -320,7 +323,7 @@ impl Shared {
     }
 
     fn run_auto_check(self: &Arc<Self>, epoch: u64, text: String) {
-        match self.ai.classify(&text) {
+        match self.client.classify(&text) {
             Ok(class) if class.should_answer() => {
                 if self
                     .with_epoch(epoch, || {
@@ -405,7 +408,7 @@ impl Shared {
             return;
         }
 
-        let raw = match self.ai.ask(&text) {
+        let raw = match self.client.ask(&text) {
             Ok(raw) => raw,
             Err(e) => {
                 self.fail_request(epoch, &e);
@@ -896,7 +899,7 @@ mod tests {
             config.clone(),
             sm,
             tx,
-            Arc::new(AIClient::new(config)),
+            Arc::new(QuestionClient::new(config)),
             Arc::new(Mutex::new(String::new())),
             Arc::new(AtomicBool::new(true)),
         );

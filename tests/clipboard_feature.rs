@@ -4,8 +4,9 @@
 //! 用假 HTTP 层替代真实模型，因此测试不联网、不触碰真实键鼠。
 
 use crossbeam_channel::unbounded;
-use fuckrank::ai::{AIClient, HttpClient, HttpError, HttpResponse};
 use fuckrank::config::Config;
+use fuckrank::http::{HttpClient, HttpError, HttpResponse};
+use fuckrank::question_client::QuestionClient;
 use fuckrank::state::{State, StateMachine};
 use fuckrank::tasks::{TrayCmd, WorkerTask};
 use fuckrank::worker::{self, Shared};
@@ -89,14 +90,14 @@ fn start_worker_with_config(http: FakeHttp, config: Config) -> WorkerFixture {
     assert!(sm.transition(State::Ready));
 
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
-    let ai = Arc::new(AIClient::with_http(config.clone(), Arc::new(http), 0));
+    let client = Arc::new(QuestionClient::with_http(config.clone(), Arc::new(http), 0));
     let running = Arc::new(AtomicBool::new(true));
     let last_clip = Arc::new(Mutex::new(String::new()));
     let shared = Arc::new(Shared::new(
         config,
         sm.clone(),
         tray_tx,
-        ai,
+        client,
         last_clip,
         running,
     ));
