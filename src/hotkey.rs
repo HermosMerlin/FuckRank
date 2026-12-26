@@ -1,9 +1,10 @@
 //! 全局热键 —— 对应 main.py 的 `HotkeyManager`。
 //!
 //! 使用 `WH_KEYBOARD_LL` 低级键盘钩子，必须运行在拥有消息循环的线程上。
-//! 钩子回调只做两件事：
+//! 钩子回调只做三件事：
 //!   1. 识别 Ctrl+Alt+G（带 300ms 防抖）；
-//!   2. 代码手动输出拦截 a–z / ESC，填空时仅拦截单按的 F / ESC。
+//!   2. 按需识别 Ctrl+Shift+V（截屏 OCR，带 300ms 防抖，吞掉避免粘贴）；
+//!   3. 代码手动输出拦截 a–z / ESC，填空时仅拦截单按的 F / ESC。
 //!
 //! 回调绝不执行阻塞操作，只向 Worker 投递轻量任务。
 
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_ESCAPE, VK_F, VK_G, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VK_Z,
+    VK_RWIN, VK_SHIFT, VK_V, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -31,7 +32,9 @@ struct HookCtx {
     sm: Arc<StateMachine>,
     tx: Sender<WorkerTask>,
     manual_mode: bool,
+    ocr_enabled: bool,
     last_trigger: Mutex<Option<Instant>>,
+    last_ocr_trigger: Mutex<Option<Instant>>,
 }
 
 static HOOK_CTX: OnceLock<HookCtx> = OnceLock::new();
@@ -47,6 +50,21 @@ impl HookCtx {
         }
         *last = Some(now);
         let _ = self.tx.send(WorkerTask::HandleHotkey);
+    }
+
+    fn trigger_ocr(&self) {
+        let now = Instant::now();
+        let mut last = self
+            .last_ocr_trigger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *last {
+            if now.duration_since(prev) < DEBOUNCE {
+                return;
+            }
+        }
+        *last = Some(now);
+        let _ = self.tx.send(WorkerTask::OcrCapture);
     }
 }
 
@@ -153,6 +171,11 @@ pub fn is_hotkey(vk: u32, ctrl_down: bool, alt_down: bool) -> bool {
     vk == VK_G.0 as u32 && ctrl_down && alt_down
 }
 
+/// 纯逻辑：Ctrl+Shift+V（截屏 OCR）是否触发。
+pub fn is_ocr_hotkey(vk: u32, ctrl: bool, shift: bool, alt: bool, win: bool) -> bool {
+    vk == VK_V.0 as u32 && ctrl && shift && !alt && !win
+}
+
 /// 仅把带有本程序专属标记的注入事件视为自身输出；外部虚拟键盘/远程输入仍按真实输入处理。
 pub fn is_self_injected(flags: u32, extra_info: usize) -> bool {
     (flags & LLKHF_INJECTED) != 0 && extra_info == SELF_INJECTED_EXTRA_INFO
@@ -189,6 +212,17 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         let alt = is_key_down(VK_MENU);
         if is_physical_hotkey(kb.vkCode, is_keydown, self_injected, ctrl, alt) {
             ctx.trigger();
+            return Some(LRESULT(1));
+        }
+    }
+
+    if ctx.ocr_enabled && !self_injected && is_keydown && kb.vkCode == VK_V.0 as u32 {
+        let ctrl = is_key_down(VK_CONTROL);
+        let shift = is_key_down(VK_SHIFT);
+        let alt = is_key_down(VK_MENU);
+        let win = is_key_down(VK_LWIN) || is_key_down(VK_RWIN);
+        if is_ocr_hotkey(kb.vkCode, ctrl, shift, alt, win) {
+            ctx.trigger_ocr();
             return Some(LRESULT(1));
         }
     }
@@ -278,13 +312,20 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 }
 
 /// 安装钩子并进入消息循环，阻塞直到收到 WM_QUIT。
-pub fn run(sm: Arc<StateMachine>, tx: Sender<WorkerTask>, manual_mode: bool) -> Result<(), String> {
+pub fn run(
+    sm: Arc<StateMachine>,
+    tx: Sender<WorkerTask>,
+    manual_mode: bool,
+    ocr_enabled: bool,
+) -> Result<(), String> {
     HOOK_CTX
         .set(HookCtx {
             sm,
             tx,
             manual_mode,
+            ocr_enabled,
             last_trigger: Mutex::new(None),
+            last_ocr_trigger: Mutex::new(None),
         })
         .map_err(|_| "热键钩子已初始化".to_string())?;
 
@@ -294,6 +335,9 @@ pub fn run(sm: Arc<StateMachine>, tx: Sender<WorkerTask>, manual_mode: bool) -> 
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0)
             .map_err(|e| format!("注册热键钩子失败: {e}"))?;
         log::info!("热键 Ctrl+Alt+G 已注册（manual_mode={manual_mode}）");
+        if ocr_enabled {
+            log::info!("热键 Ctrl+Shift+V（截屏 OCR）已注册");
+        }
 
         let mut msg = MSG::default();
         loop {
@@ -321,6 +365,16 @@ mod tests {
         assert!(!is_hotkey(VK_G.0 as u32, true, false));
         assert!(!is_hotkey(VK_G.0 as u32, false, true));
         assert!(!is_hotkey(VK_A.0 as u32, true, true));
+    }
+
+    #[test]
+    fn ocr_hotkey_requires_only_ctrl_shift_v() {
+        assert!(is_ocr_hotkey(VK_V.0 as u32, true, true, false, false));
+        assert!(!is_ocr_hotkey(VK_V.0 as u32, true, false, false, false));
+        assert!(!is_ocr_hotkey(VK_V.0 as u32, false, true, false, false));
+        assert!(!is_ocr_hotkey(VK_V.0 as u32, true, true, true, false));
+        assert!(!is_ocr_hotkey(VK_V.0 as u32, true, true, false, true));
+        assert!(!is_ocr_hotkey(VK_G.0 as u32, true, true, false, false));
     }
 
     #[test]

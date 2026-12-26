@@ -49,6 +49,7 @@ pub struct Shared {
     pub last_clip: Arc<Mutex<String>>,
     pub running: Arc<AtomicBool>,
     pub main_tid: AtomicU32,
+    capture: Box<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>,
     epoch: AtomicU64,
     /// 串行化「epoch 变更（重置/终止/退出）」与「状态迁移 / 答案写入」，避免竞态写歪状态。
     control: Mutex<()>,
@@ -74,10 +75,20 @@ impl Shared {
             last_clip,
             running,
             main_tid: AtomicU32::new(0),
+            capture: Box::new(crate::screenshot::capture_primary_png),
             epoch: AtomicU64::new(0),
             control: Mutex::new(()),
             ws: Mutex::new(WorkerState::default()),
         }
+    }
+
+    /// 替换截图函数（用于离线集成测试）。
+    pub fn with_screen_capture(
+        mut self,
+        f: impl Fn() -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.capture = Box::new(f);
+        self
     }
 
     fn current_epoch(&self) -> u64 {
@@ -222,6 +233,90 @@ impl Shared {
                 this.fail_request(epoch, "内部错误：请求线程异常退出");
             }
         });
+    }
+
+    /// 新增：Ctrl+Shift+V 触发的截屏 OCR 识题流程。
+    ///
+    /// 全程不读也不写剪贴板：截图 → DeepSeek OCR → 提取题目 → `request_and_apply`。
+    pub fn ocr_request(self: &Arc<Self>) {
+        let cur_state = self.sm.state();
+        if cur_state != State::Ready {
+            log::info!("截屏 OCR：当前状态 {}，忽略", cur_state.name());
+            return;
+        }
+        let epoch = {
+            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.sm.transition_from(State::Ready, State::Requesting) {
+                return;
+            }
+            self.clear_answers();
+            let _ = self.tray.send(TrayCmd::SetAnswer(None));
+            let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
+            self.current_epoch()
+        };
+        log::info!("已触发截屏 OCR 识题");
+
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.run_ocr(epoch);
+            }))
+            .is_err()
+            {
+                this.fail_request(epoch, "内部错误：请求线程异常退出");
+            }
+        });
+    }
+
+    fn run_ocr(self: &Arc<Self>, epoch: u64) {
+        let png = match (self.capture)() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.fail_request(epoch, &format!("截屏失败: {e}"));
+                return;
+            }
+        };
+        if !self.epoch_unchanged(epoch) {
+            log::info!("截屏 OCR 已被强制重置取消");
+            return;
+        }
+
+        let ocr_text = match self.ai.ocr_image(&png) {
+            Ok(text) => text,
+            Err(e) => {
+                self.fail_request(epoch, &e);
+                return;
+            }
+        };
+        if ocr_text.trim().is_empty() {
+            self.reject_fill(epoch, "OCR 未识别到文字");
+            return;
+        }
+        if !self.epoch_unchanged(epoch) {
+            log::info!("截屏 OCR 已被强制重置取消");
+            return;
+        }
+
+        match self.ai.extract_question(&ocr_text) {
+            Ok(Some(question)) => {
+                if self
+                    .with_epoch(epoch, || {
+                        log::info!("已从屏幕提取题目（{} 字符），开始生成答案", question.chars().count());
+                    })
+                    .is_none()
+                {
+                    log::info!("截屏 OCR 已被强制重置取消");
+                    return;
+                }
+                self.request_and_apply(epoch, Some(question));
+            }
+            Ok(None) => {
+                self.reject_fill(epoch, "屏幕上未识别到题目");
+            }
+            Err(e) => {
+                self.fail_request(epoch, &e);
+            }
+        }
     }
 
     fn run_auto_check(self: &Arc<Self>, epoch: u64, text: String) {
@@ -720,6 +815,7 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
     while let Ok(task) = rx.recv() {
         match task {
             WorkerTask::HandleHotkey => shared.handle_hotkey(),
+            WorkerTask::OcrCapture => shared.ocr_request(),
             WorkerTask::Request(text) => shared.do_request(text),
             WorkerTask::AutoCheck(text) => shared.auto_check(text),
             WorkerTask::TypeNextChar => shared.type_next_char(),

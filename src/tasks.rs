@@ -8,6 +8,8 @@ use crate::state::State;
 pub enum WorkerTask {
     /// 热键 Ctrl+Alt+G 触发。
     HandleHotkey,
+    /// 热键 Ctrl+Shift+V 触发：截取主屏并走 DeepSeek OCR 识题。
+    OcrCapture,
     /// 发起一次请求。`None` 表示重新读取剪贴板；`Some(text)` 表示使用监听线程传来的文本。
     Request(Option<String>),
     /// 新增：剪贴板监听检测到变化。立即进入 REQUESTING（黄色），

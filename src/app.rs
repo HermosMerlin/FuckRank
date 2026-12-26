@@ -39,6 +39,7 @@ fn acquire_instance_mutex(name: PCWSTR) -> Result<InstanceMutex, String> {
 
 pub fn run() -> Result<(), String> {
     let _instance_guard = acquire_instance_mutex(w!("Local\\fuckRank-single-instance"))?;
+    crate::screenshot::enable_dpi_awareness();
 
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
@@ -114,9 +115,20 @@ pub fn run() -> Result<(), String> {
         log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
     }
 
+    if config.ocr_enabled {
+        log::info!("截屏 OCR 模式已启用（热键 Ctrl+Shift+V）");
+    } else {
+        log::info!("截屏 OCR 模式未启用（config.json: ocr_enabled=false）");
+    }
+
     log::info!("fuckRank (Rust) 已启动，按 Ctrl+Alt+G 开始");
     // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
-    let res = hotkey::run(sm, worker_tx, config.typing_mode == "manual");
+    let res = hotkey::run(
+        sm,
+        worker_tx,
+        config.typing_mode == "manual",
+        config.ocr_enabled,
+    );
 
     // 无论热键循环正常退出还是出错返回，都执行统一清理
     running.store(false, Ordering::SeqCst);
