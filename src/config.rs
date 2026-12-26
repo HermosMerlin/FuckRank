@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub struct Config {
     pub api_key: String,
     pub base_url: String,
@@ -112,6 +112,28 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 只合并面板中修改过的字段。外部编辑和损坏的配置必须由用户确认后再处理。
+    pub fn save_changes(&self, path: &Path, previous: &Config) -> Result<(), String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("无法读取配置：{e}"))?;
+        let mut data: Value =
+            serde_json::from_str(&raw).map_err(|_| "配置文件损坏，请先修复 config.json")?;
+        if !data.is_object() {
+            return Err("配置文件必须是 JSON 对象，请先修复 config.json".into());
+        }
+        if &Self::from_value(&data) != previous {
+            return Err("配置已在外部修改，请重新启动后再编辑".into());
+        }
+        let old = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+        let new = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        for (key, value) in new.as_object().ok_or("无法序列化配置")? {
+            if old[key] != *value {
+                data[key] = value.clone();
+            }
+        }
+        let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+        write_atomic(path, &format!("{text}\n")).map_err(|e| format!("无法保存配置：{e}"))
+    }
+
     /// 模板配置（写盘用）。字段顺序即 JSON 输出顺序。
     pub fn default_value() -> Value {
         json!({
@@ -357,6 +379,32 @@ fn get_bool(v: &Value, key: &str, default: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_preserve_unknown_fields_and_reject_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"custom":123,"model":"old","typing_delay_ms":50000}"#,
+        )
+        .unwrap();
+        let old = Config::load(&path);
+        let mut updated = old.clone();
+        updated.model = "new".into();
+        updated.ocr_enabled = false;
+        updated.save_changes(&path, &old).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["custom"], 123);
+        assert_eq!(saved["typing_delay_ms"], 50000);
+        assert_eq!(Config::load(&path), updated);
+        assert!(old.save_changes(&path, &old).is_err());
+        for raw in ["{", "[]", "null"] {
+            fs::write(&path, raw).unwrap();
+            assert!(updated.save_changes(&path, &old).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
     use std::io::Write;
 
     fn write(path: &Path, text: &str) {

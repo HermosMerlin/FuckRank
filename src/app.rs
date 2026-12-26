@@ -9,12 +9,13 @@ use crate::tasks::{TrayCmd, WorkerTask};
 use crate::tray;
 use crate::worker::{self, Shared};
 use crossbeam_channel::{bounded, unbounded};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentThreadId, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE, WM_USER};
 
 struct InstanceMutex(HANDLE);
@@ -27,25 +28,34 @@ impl Drop for InstanceMutex {
     }
 }
 
-fn acquire_instance_mutex(name: PCWSTR) -> Result<InstanceMutex, String> {
+fn acquire_instance_mutex(name: PCWSTR) -> Result<Option<InstanceMutex>, String> {
     let handle = unsafe { CreateMutexW(None, true, name) }
         .map_err(|e| format!("创建单实例互斥体失败: {e}"))?;
     let guard = InstanceMutex(handle);
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Err("已有一个 fuckRank 实例在运行".to_string());
+        return Ok(None);
     }
-    Ok(guard)
+    Ok(Some(guard))
 }
 
 pub fn run() -> Result<(), String> {
-    let _instance_guard = acquire_instance_mutex(w!("Local\\fuckRank-single-instance"))?;
+    let signal = unsafe {
+        let event = CreateEventW(None, false, false, w!("Local\\fuckRank-open-settings"))
+            .map_err(|e| format!("创建设置窗口事件失败：{e}"))?;
+        OwnedHandle::from_raw_handle(event.0)
+    };
+    let Some(instance) = acquire_instance_mutex(w!("Local\\fuckRank-single-instance"))? else {
+        return unsafe { SetEvent(HANDLE(signal.as_raw_handle())) }
+            .map_err(|e| format!("唤起设置窗口失败：{e}"));
+    };
 
     // 快捷方式、资源管理器和命令行可能使用不同的工作目录。
     let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件: {e}"))?;
     crate::logging::init(&exe.with_file_name("runtime.log"))?;
     log::info!("fuckRank {} 启动中", env!("CARGO_PKG_VERSION"));
     crate::screenshot::enable_dpi_awareness();
-    let config = Config::load(exe.with_file_name("config.json"));
+    let path = exe.with_file_name("config.json");
+    let config = Config::load(&path);
     crate::logging::set_secrets(&config)?;
     let sm = Arc::new(StateMachine::new());
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
@@ -83,7 +93,8 @@ pub fn run() -> Result<(), String> {
     {
         let tx = worker_tx.clone();
         let (started, status) = bounded(1);
-        std::thread::spawn(move || tray::run(tray_rx, tx, started));
+        let panel = crate::gui::Panel::new(path, shared.clone(), tx.clone());
+        std::thread::spawn(move || tray::run(tray_rx, tx, started, panel, signal));
         status.recv().map_err(|_| "托盘线程在启动时意外退出")??;
     }
 
@@ -136,6 +147,12 @@ pub fn run() -> Result<(), String> {
     let _ = tray_tx.send(TrayCmd::Stop);
     std::thread::sleep(Duration::from_millis(100));
     log::info!("fuckRank (Rust) 已退出");
+    if res.is_ok() && shared.restart.load(Ordering::Acquire) {
+        drop(instance);
+        std::process::Command::new(exe)
+            .spawn()
+            .map_err(|e| format!("重新启动失败：{e}"))?;
+    }
     res
 }
 
@@ -199,9 +216,9 @@ mod tests {
         let name = w!("Local\\fuckRank-single-instance-unit-test");
         let first = acquire_instance_mutex(name).expect("首次创建互斥体应成功");
         let second = acquire_instance_mutex(name);
-        assert!(second.is_err(), "重复创建同名互斥体应被拒绝");
+        assert!(second.unwrap().is_none(), "重复创建同名互斥体应被拒绝");
         drop(first);
         let third = acquire_instance_mutex(name);
-        assert!(third.is_ok(), "释放后应允许重新获取互斥体");
+        assert!(third.unwrap().is_some(), "释放后应允许重新获取互斥体");
     }
 }

@@ -84,5 +84,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "fuckRank $GITHUB_REF_NAME · Windows x64 便携版" \
             --generate-notes \
-            --notes '下载 `fuckRank.exe` 到可写目录，双击启动。首次运行后编辑同目录的 `config.json` 并重启。升级请先退出托盘程序，只替换 EXE。' \
+            --notes '下载 `fuckRank.exe` 到可写目录，双击启动。在控制面板中填写模型连接信息，检查监听与识别选项，保存并重启。升级请先退出托盘程序，只替换 EXE。' \
             fuckRank.exe fuckRank.exe.sha256

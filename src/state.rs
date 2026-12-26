@@ -1,5 +1,6 @@
 //! 状态机 —— 对应 core.py 的 `State` / `StateMachine`。
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,7 +52,13 @@ pub struct StateMachine {
     /// 钩子要在同一次读取中区分代码输出和逐空待命，避免切换时吞错按键。
     state: Mutex<(State, bool)>,
     on_change: Mutex<Option<Callback>>,
+    // 低两位分别表示面板打开、手动暂停；高位记录每次变更，防止两次轮询间快速开关。
+    input_guard: AtomicU64,
+    resume_sequence: AtomicU32,
 }
+
+pub(crate) const PANEL: u64 = 1;
+pub(crate) const PAUSED: u64 = 2;
 
 impl Default for StateMachine {
     fn default() -> Self {
@@ -64,11 +71,48 @@ impl StateMachine {
         Self {
             state: Mutex::new((State::Idle, false)),
             on_change: Mutex::new(None),
+            input_guard: AtomicU64::new(0),
+            resume_sequence: AtomicU32::new(0),
         }
     }
 
     pub fn state(&self) -> State {
         self.snapshot().0
+    }
+
+    pub(crate) fn input_guard(&self) -> u64 {
+        self.input_guard.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn input_blocked(&self) -> bool {
+        self.input_guard() & (PANEL | PAUSED) != 0
+    }
+
+    pub(crate) fn resume_sequence(&self) -> u32 {
+        self.resume_sequence.load(Ordering::Acquire)
+    }
+
+    /// 与请求、打字的开始互斥，避免面板抢走正在输出的焦点。
+    pub(crate) fn set_guard(&self, flag: u64, enabled: bool) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled && matches!(state.0, State::Requesting | State::Typing) {
+            return false;
+        }
+        let old = self.input_guard();
+        let new = if enabled { old | flag } else { old & !flag };
+        if old != new {
+            #[cfg(windows)]
+            if new & (PANEL | PAUSED) == 0 {
+                // 在允许接题前记下序号，不能误吞面板关闭后立即复制的第一道题。
+                self.resume_sequence.store(
+                    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() },
+                    Ordering::Release,
+                );
+            }
+            self.input_guard
+                .store(new.wrapping_add(4), Ordering::Release);
+        }
+        true
     }
 
     pub(crate) fn snapshot(&self) -> (State, bool) {
@@ -93,7 +137,10 @@ impl StateMachine {
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let from = guard.0;
-            if expected.is_some_and(|exp| from != exp) || !from.can_transition_to(target) {
+            if expected.is_some_and(|exp| from != exp)
+                || !from.can_transition_to(target)
+                || (matches!(target, State::Requesting | State::Typing) && self.input_blocked())
+            {
                 Err(from)
             } else {
                 *guard = (target, filling);
@@ -156,6 +203,25 @@ impl StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_and_pause_block_input_independently_without_interrupting_work() {
+        let sm = StateMachine::new();
+        assert!(sm.transition(State::Ready));
+        assert!(sm.set_guard(PANEL, true));
+        assert!(sm.set_guard(PAUSED, true));
+        assert!(!sm.transition(State::Requesting));
+        assert!(sm.set_guard(PANEL, false));
+        assert!(!sm.start_fill());
+        assert!(sm.set_guard(PAUSED, false));
+        assert!(!sm.input_blocked());
+        assert_ne!(sm.input_guard(), 0);
+        assert!(sm.transition(State::Requesting));
+        assert!(!sm.set_guard(PANEL, true));
+        assert!(sm.transition(State::Ready));
+        assert!(sm.transition(State::Typing));
+        assert!(!sm.set_guard(PAUSED, true));
+    }
 
     #[test]
     fn fill_mode_stays_scoped_to_one_typing_session() {

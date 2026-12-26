@@ -29,6 +29,8 @@ pub mod clipboard;
 #[cfg(windows)]
 pub mod clipboard_watch;
 #[cfg(windows)]
+mod gui;
+#[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
 pub mod http;

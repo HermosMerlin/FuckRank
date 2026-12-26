@@ -4,16 +4,20 @@
 //! channel 投递到托盘线程处理，其他线程不直接碰 `TrayIcon`。
 
 use crate::answer::Answer;
+use crate::gui::Panel;
 use crate::icon;
 use crate::state::State;
 use crate::tasks::{TrayCmd, WorkerTask};
 use crossbeam_channel::{Receiver, Sender};
-use std::time::Duration;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
-use windows::Win32::Foundation::HWND;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{HANDLE, HWND, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, MessageBoxW, PeekMessageW, TranslateMessage, MB_ICONINFORMATION, MB_OK, MSG,
+    PM_REMOVE,
 };
 
 pub const TITLE: &str = "fuckRank — Ctrl+Alt+G";
@@ -50,17 +54,44 @@ fn next_progress(
     }
 }
 
-pub fn run(
+fn notify(text: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("fuckRank"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+pub(crate) fn run(
     rx: Receiver<TrayCmd>,
     worker_tx: Sender<WorkerTask>,
     started: Sender<Result<(), String>>,
+    mut panel: Panel,
+    signal: OwnedHandle,
 ) {
     let menu = Menu::new();
+    let open_item = MenuItem::new("打开控制面板", true, None);
+    let model_item = MenuItem::new("模型连接与测试…", true, None);
+    let pause_item = CheckMenuItem::new("暂停服务", true, false, None);
+    let log_item = MenuItem::new("查看运行日志", true, None);
+    let divider = PredefinedMenuItem::separator();
     let reset_item = MenuItem::new("强制重置为空闲", true, None);
     let quit_item = MenuItem::new("退出", true, None);
     let separator = PredefinedMenuItem::separator();
 
-    if let Err(e) = menu.append_items(&[&reset_item, &separator, &quit_item]) {
+    if let Err(e) = menu.append_items(&[
+        &open_item,
+        &model_item,
+        &divider,
+        &pause_item,
+        &reset_item,
+        &log_item,
+        &separator,
+        &quit_item,
+    ]) {
         let _ = started.send(Err(format!("创建托盘菜单失败: {e}")));
         return;
     }
@@ -74,6 +105,7 @@ pub fn run(
 
     let tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip(TITLE)
         .with_icon(make_icon(state, answer.as_ref(), None))
         .build()
@@ -89,10 +121,36 @@ pub fn run(
     }
     drop(started);
 
+    let mut open = panel.needs_setup();
+    let mut page = open.then_some(1);
     loop {
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                open = true;
+            }
+        }
+        let mut toggle = false;
         // 菜单点击
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == reset_id {
+            if event.id == *open_item.id() || event.id == *model_item.id() {
+                open = true;
+                if event.id == *model_item.id() {
+                    page = Some(1);
+                }
+            } else if event.id == *pause_item.id() {
+                toggle = true;
+            } else if event.id == *log_item.id() {
+                if let Err(e) = panel.open_log() {
+                    notify(&e);
+                }
+            } else if event.id == reset_id {
                 let _ = worker_tx.send(WorkerTask::ForceReset);
             } else if event.id == quit_id {
                 let _ = worker_tx.send(WorkerTask::Quit);
@@ -106,6 +164,7 @@ pub fn run(
             changed |= next != progress;
             progress = next;
             match cmd {
+                TrayCmd::TogglePause => toggle = true,
                 TrayCmd::SetState(next) => {
                     if should_clear_error(next) {
                         changed |= last_error.take().is_some();
@@ -123,17 +182,59 @@ pub fn run(
                 }
                 TrayCmd::FillProgress { .. } => {}
                 TrayCmd::Stop => {
+                    panel.stop();
                     let _ = tray.set_visible(false);
                     log::info!("托盘已停止");
                     return;
                 }
             }
         }
+        if toggle {
+            if !panel.toggle_pause() {
+                log::info!("当前任务尚未结束，暂不能暂停");
+            }
+            pause_item.set_checked(panel.paused());
+            changed = true;
+        }
+        if open {
+            if matches!(state, State::Typing | State::Requesting) {
+                // 输出时弹窗会抢走焦点，不能让后续文字打进设置窗口。
+                page = None;
+                log::info!("任务进行中，暂不打开控制面板");
+            } else if let Err(e) = panel.open(page.take()) {
+                notify(&e);
+            }
+            open = false;
+            changed = true;
+        }
         if changed {
-            let icon = make_icon(state, answer.as_ref(), progress);
-            let tooltip = progress
-                .map(FillProgress::tooltip)
-                .unwrap_or_else(|| format_tooltip(last_error.as_deref()));
+            let available = !matches!(state, State::Typing | State::Requesting);
+            open_item.set_enabled(available);
+            model_item.set_enabled(available);
+            pause_item.set_enabled(available);
+            log_item.set_enabled(available);
+            panel.update(state);
+            let icon = if panel.paused() {
+                make_icon(State::Idle, None, None)
+            } else {
+                make_icon(state, answer.as_ref(), progress)
+            };
+            let tooltip = if panel.paused() {
+                "fuckRank — 已暂停".to_owned()
+            } else if progress.is_none() && last_error.is_none() {
+                let status = match state {
+                    State::Idle => "正在连接",
+                    State::Ready => "已就绪 · 左键打开控制面板",
+                    State::Requesting => "正在请求 · 任务结束后可打开面板",
+                    State::Typing => "正在输出 · 按 Ctrl+Alt+G 可终止",
+                    State::Error => "连接异常",
+                };
+                format!("{TITLE}\n{status}")
+            } else {
+                progress
+                    .map(FillProgress::tooltip)
+                    .unwrap_or_else(|| format_tooltip(last_error.as_deref()))
+            };
             if let Err(e) = tray.set_icon(Some(icon)) {
                 log::warn!("更新托盘图标失败: {e}");
             }
@@ -151,7 +252,15 @@ pub fn run(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(16));
+        match unsafe { WaitForSingleObject(HANDLE(signal.as_raw_handle()), 16) } {
+            WAIT_OBJECT_0 => open = true,
+            WAIT_FAILED => {
+                log::error!("等待设置事件失败：{}", std::io::Error::last_os_error());
+                let _ = worker_tx.send(WorkerTask::Quit);
+                return;
+            }
+            _ => {}
+        }
     }
 }
 

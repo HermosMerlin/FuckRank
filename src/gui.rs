@@ -1,0 +1,549 @@
+//! Slint 设置窗口按需创建。窗口线程独占界面对象，其他线程只投递事件。
+
+use crate::config::Config;
+use crate::question_client::QuestionClient;
+use crate::state::{State, PANEL, PAUSED};
+use crate::tasks::{TrayCmd, WorkerTask};
+use crate::worker::Shared;
+use crossbeam_channel::{bounded, Sender};
+use slint::winit_030::WinitWindowAccessor;
+use slint::{CloseRequestResponse, Color, ComponentHandle, Weak};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+slint::include_modules!();
+
+pub(crate) struct Panel {
+    path: PathBuf,
+    shared: Arc<Shared>,
+    worker: Sender<WorkerTask>,
+    window: Option<Weak<SettingsWindow>>,
+}
+
+impl Panel {
+    pub fn new(path: PathBuf, shared: Arc<Shared>, worker: Sender<WorkerTask>) -> Self {
+        Self {
+            path,
+            shared,
+            worker,
+            window: None,
+        }
+    }
+
+    pub fn needs_setup(&self) -> bool {
+        let c = &self.shared.config;
+        c.api_key.is_empty() || c.base_url.is_empty() || c.model.is_empty()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.sm.input_guard() & PAUSED != 0
+    }
+
+    pub fn toggle_pause(&self) -> bool {
+        self.shared.sm.set_guard(PAUSED, !self.paused())
+    }
+
+    pub fn open_log(&self) -> Result<(), String> {
+        open_files(&self.path, true)
+    }
+
+    pub fn open(&mut self, page: Option<i32>) -> Result<(), String> {
+        if !self.shared.sm.set_guard(PANEL, true) {
+            return Err("正在处理题目或输出答案，请先结束任务或从托盘强制重置。".into());
+        }
+        let result = if let Some(weak) = &self.window {
+            let sm = self.shared.sm.clone();
+            weak.upgrade_in_event_loop(move |ui| {
+                if let Some(page) = page {
+                    ui.set_page(page);
+                }
+                if let Err(e) = ui.show() {
+                    sm.set_guard(PANEL, false);
+                    log::error!("显示设置窗口失败：{e}");
+                    return;
+                }
+                ui.window().with_winit_window(|w| {
+                    w.set_minimized(false);
+                    w.focus_window();
+                });
+            })
+            .map_err(|e| format!("无法唤起设置窗口：{e}"))
+        } else {
+            self.start(page.unwrap_or(0))
+        };
+        if result.is_err() {
+            self.shared.sm.set_guard(PANEL, false);
+        }
+        result
+    }
+
+    fn start(&mut self, page: i32) -> Result<(), String> {
+        let path = self.path.clone();
+        let shared = self.shared.clone();
+        let worker = self.worker.clone();
+        let (tx, rx) = bounded(1);
+        std::thread::Builder::new()
+            .name("settings".into())
+            .spawn(move || {
+                let ui = match create_window(&path, &shared, worker, page) {
+                    Ok(ui) => ui,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("创建设置窗口失败：{e}")));
+                        return;
+                    }
+                };
+                if tx.send(Ok(ui.as_weak())).is_err() {
+                    return;
+                }
+                if let Err(e) = slint::run_event_loop_until_quit() {
+                    log::error!("设置窗口消息循环失败：{e}");
+                }
+                shared.sm.set_guard(PANEL, false);
+            })
+            .map_err(|e| format!("无法创建设置线程：{e}"))?;
+        self.window = Some(rx.recv().map_err(|_| "设置线程启动失败")??);
+        Ok(())
+    }
+
+    pub fn update(&self, state: State) {
+        let Some(weak) = &self.window else { return };
+        let paused = self.paused();
+        if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
+            let (title, detail, color) = if paused {
+                ("已暂停", "恢复后关闭面板，即可继续接题", 0xb57417)
+            } else {
+                match state {
+                    State::Idle => ("正在连接", "正在检查配置和 API 服务", 0x7e91ac),
+                    State::Ready => ("服务已就绪", "关闭面板后即可使用快捷键", 0x13966a),
+                    State::Requesting => ("正在请求", "正在等待模型响应", 0x295cca),
+                    State::Typing => ("正在输出", "Ctrl + Alt + G 可终止输入", 0x7353bd),
+                    State::Error => ("连接异常", "请检查模型连接设置或查看运行日志", 0xc9483d),
+                }
+            };
+            ui.set_paused(paused);
+            ui.set_status(title.into());
+            ui.set_detail(detail.into());
+            ui.set_indicator(Color::from_argb_encoded(0xff000000 | color));
+        }) {
+            log::warn!("无法更新设置窗口状态：{e}");
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.window.is_some() {
+            if let Err(e) = slint::quit_event_loop() {
+                log::warn!("关闭设置窗口失败：{e}");
+            }
+        }
+    }
+}
+
+fn open_files(path: &Path, log: bool) -> Result<(), String> {
+    let result = if log {
+        Command::new("notepad.exe")
+            .arg(path.with_file_name("runtime.log"))
+            .spawn()
+    } else {
+        Command::new("explorer.exe")
+            .arg(path.parent().ok_or("无法定位程序目录")?)
+            .spawn()
+    };
+    result.map(|_| ()).map_err(|e| format!("打开失败：{e}"))
+}
+
+fn message(ui: &SettingsWindow, failed: bool, text: &str) {
+    ui.set_failed(failed);
+    ui.set_message(text.into());
+}
+
+fn fill(ui: &SettingsWindow, c: &Config) {
+    ui.set_endpoint(c.base_url.as_str().into());
+    ui.set_api_key(c.api_key.as_str().into());
+    ui.set_model(c.model.as_str().into());
+    ui.set_passive(c.health_check_mode == "passive");
+    ui.set_language(c.answer_language.as_str().into());
+    ui.set_automatic(c.typing_mode == "auto");
+    ui.set_optimized(c.output_mode == "optimized");
+    ui.set_auto_brace(c.editor_auto_brace);
+    ui.set_delay(c.typing_delay_ms.to_string().into());
+    ui.set_jitter(c.typing_jitter);
+    ui.set_jitter_range(c.typing_jitter_range_ms.to_string().into());
+    ui.set_long_pause(c.long_pause_enabled);
+    ui.set_chance(c.long_pause_chance.to_string().into());
+    ui.set_pause_min(c.long_pause_min_ms.to_string().into());
+    ui.set_pause_max(c.long_pause_max_ms.to_string().into());
+    ui.set_watch(c.clipboard_watch_enabled);
+    ui.set_interval(c.clipboard_watch_interval_ms.to_string().into());
+    ui.set_ocr(c.ocr_enabled);
+    ui.set_ocr_endpoint(c.ocr_base_url.as_str().into());
+    ui.set_ocr_key(c.ocr_api_key.as_str().into());
+}
+
+fn validate_url(address: &str, name: &str) -> Result<(), String> {
+    if url::Url::parse(address).is_ok_and(|url| {
+        matches!(url.scheme(), "https" | "http")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} 应为 HTTP(S) 地址，不能包含账号、查询参数或片段"
+        ))
+    }
+}
+
+fn connection(ui: &SettingsWindow, c: &mut Config) -> Result<(), String> {
+    c.base_url = ui.get_endpoint().trim().to_owned();
+    c.api_key = ui.get_api_key().trim().to_owned();
+    c.model = ui.get_model().trim().to_owned();
+    validate_url(&c.base_url, "API 地址")?;
+    if c.api_key.is_empty() || c.model.is_empty() {
+        return Err("请填写 API 密钥和模型名称".into());
+    }
+    c.health_check_mode = if ui.get_passive() {
+        "passive"
+    } else {
+        "models"
+    }
+    .into();
+    Ok(())
+}
+
+fn bounded_number(raw: &str, min: u64, max: u64, name: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{name}应为 {min} 至 {max} 的整数"))
+}
+
+fn read_form(ui: &SettingsWindow, mut c: Config) -> Result<Config, String> {
+    connection(ui, &mut c)?;
+    c.answer_language = ui.get_language().trim().to_owned();
+    if c.answer_language.is_empty() {
+        return Err("请填写答案语言".into());
+    }
+    c.typing_mode = if ui.get_automatic() { "auto" } else { "manual" }.into();
+    c.output_mode = if ui.get_optimized() {
+        "optimized"
+    } else {
+        "raw"
+    }
+    .into();
+    c.editor_auto_brace = ui.get_auto_brace();
+    c.typing_delay_ms = bounded_number(&ui.get_delay(), 0, 5000, "输入间隔")?;
+    c.typing_jitter = ui.get_jitter();
+    if c.typing_jitter {
+        c.typing_jitter_range_ms = bounded_number(&ui.get_jitter_range(), 0, 5000, "抖动范围")?;
+    }
+    c.long_pause_enabled = ui.get_long_pause();
+    if c.long_pause_enabled {
+        c.long_pause_chance = ui
+            .get_chance()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| (0.0..=1.0).contains(n))
+            .ok_or("停顿概率应在 0 到 1 之间")?;
+        c.long_pause_min_ms = bounded_number(&ui.get_pause_min(), 0, 120_000, "最短停顿")?;
+        c.long_pause_max_ms = bounded_number(&ui.get_pause_max(), 0, 120_000, "最长停顿")?;
+        if c.long_pause_min_ms > c.long_pause_max_ms {
+            return Err("最短停顿不能超过最长停顿".into());
+        }
+    }
+    c.clipboard_watch_enabled = ui.get_watch();
+    if c.clipboard_watch_enabled {
+        c.clipboard_watch_interval_ms = ui
+            .get_interval()
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n >= 100)
+            .ok_or("轮询间隔应为不小于 100 的整数")?;
+    }
+    c.ocr_enabled = ui.get_ocr();
+    c.ocr_base_url = ui.get_ocr_endpoint().trim().to_owned();
+    if c.ocr_enabled {
+        validate_url(&c.ocr_base_url, "OCR 地址")?;
+    }
+    c.ocr_api_key = ui.get_ocr_key().trim().to_owned();
+    Ok(c)
+}
+
+fn test_connection(ui: &SettingsWindow) {
+    let mut config = Config::default();
+    if let Err(e) = connection(ui, &mut config) {
+        message(ui, true, &e);
+        return;
+    }
+    // 手动测试必须实际访问 /models，不能把被动模式的本地校验当成联网成功。
+    config.health_check_mode = "models".into();
+    ui.set_testing(true);
+    message(ui, false, "正在连接 /models …");
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let (ok, detail) = QuestionClient::new(config.clone()).health_check();
+        let elapsed = start.elapsed().as_millis();
+        if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_testing(false);
+            if ui.get_endpoint().trim() != config.base_url
+                || ui.get_api_key().trim() != config.api_key
+            {
+                message(&ui, false, "连接参数已改变，请重新测试");
+            } else if ok {
+                message(
+                    &ui,
+                    false,
+                    &format!("连接成功 · {elapsed} ms · 未验证具体模型的调用权限"),
+                );
+            } else {
+                let text = if detail.starts_with("API 检查失败") {
+                    "请求失败，请检查地址与网络"
+                } else {
+                    &detail
+                };
+                message(&ui, true, text);
+            }
+        }) {
+            log::warn!("返回连接测试结果失败：{e}");
+        }
+    });
+}
+
+fn create_window(
+    path: &Path,
+    shared: &Arc<Shared>,
+    worker: Sender<WorkerTask>,
+    page: i32,
+) -> Result<SettingsWindow, slint::PlatformError> {
+    let ui = SettingsWindow::new()?;
+    let config = &shared.config;
+    fill(&ui, config);
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_page(page);
+    ui.set_running_model(
+        if config.model.is_empty() {
+            "未配置"
+        } else {
+            &config.model
+        }
+        .into(),
+    );
+    ui.set_running_language(config.answer_language.as_str().into());
+    ui.set_running_output(
+        if config.typing_mode == "auto" {
+            "自动输入"
+        } else {
+            "手动输入"
+        }
+        .into(),
+    );
+    ui.set_running_ocr(config.ocr_enabled);
+    let saved = Rc::new(RefCell::new(config.clone()));
+    let weak = ui.as_weak();
+    let previous = saved.clone();
+    let file = path.to_owned();
+    let app = shared.clone();
+    ui.on_save(move |restart| {
+        let Some(ui) = weak.upgrade() else { return };
+        let result = read_form(&ui, previous.borrow().clone()).and_then(|next| {
+            next.save_changes(&file, &previous.borrow())?;
+            Ok(next)
+        });
+        match result {
+            Err(e) => message(&ui, true, &e),
+            Ok(next) => {
+                fill(&ui, &next);
+                *previous.borrow_mut() = next;
+                message(&ui, false, "配置已保存，重启后生效");
+                if restart {
+                    app.restart.store(true, Ordering::Release);
+                    if worker.send(WorkerTask::Quit).is_err() {
+                        app.restart.store(false, Ordering::Release);
+                        message(&ui, true, "配置已保存，请手动重新启动");
+                    }
+                }
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_revert(move || {
+        if let Some(ui) = weak.upgrade() {
+            fill(&ui, &saved.borrow());
+            message(&ui, false, "已还原为上次保存的配置");
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_test(move || {
+        if let Some(ui) = weak.upgrade() {
+            test_connection(&ui);
+        }
+    });
+    let weak = ui.as_weak();
+    let file = path.to_owned();
+    ui.on_open_files(move |log| {
+        if let (Err(e), Some(ui)) = (open_files(&file, log), weak.upgrade()) {
+            message(&ui, true, &e);
+        }
+    });
+    let tray = shared.tray.clone();
+    ui.on_toggle_pause(move || {
+        if tray.send(TrayCmd::TogglePause).is_err() {
+            log::error!("无法联系托盘线程");
+        }
+    });
+    let sm = shared.sm.clone();
+    ui.window().on_close_requested(move || {
+        sm.set_guard(PANEL, false);
+        CloseRequestResponse::HideWindow
+    });
+    ui.show()?;
+    Ok(ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "需要 Windows 桌面；仅使用临时配置与本机模拟接口"]
+    fn panel_smoke() {
+        use crate::state::StateMachine;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{atomic::AtomicBool, Mutex};
+        use std::time::Duration;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+        let response = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut bytes = [0u8; 4096];
+            let n = stream.read(&mut bytes).unwrap();
+            assert!(bytes[..n].starts_with(b"GET /v1/models "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            api_key: "fixture-only".into(),
+            base_url: endpoint,
+            health_check_mode: "passive".into(),
+            model: "gpt-4.1-mini".into(),
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (tray, commands) = crossbeam_channel::unbounded();
+        let (worker, tasks) = crossbeam_channel::unbounded();
+        let app = Arc::new(Shared::new(
+            cfg.clone(),
+            Arc::new(StateMachine::new()),
+            tray,
+            Arc::new(QuestionClient::new(cfg.clone())),
+            Arc::new(Mutex::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let mut panel = Panel::new(path.clone(), app.clone(), worker);
+        panel.open(None).unwrap();
+        panel.update(State::Ready);
+        let weak = panel.window.clone().unwrap();
+        let (done, result) = bounded(1);
+        weak.upgrade_in_event_loop(move |ui| {
+            assert_eq!(read_form(&ui, Config::default()).unwrap(), cfg);
+            if let Some(out) = std::env::var_os("FUCKRANK_TEST_SNAPSHOTS") {
+                for page in 0..5 {
+                    ui.set_page(page);
+                    let snap = ui.window().take_snapshot().unwrap();
+                    let file =
+                        std::fs::File::create(Path::new(&out).join(format!("panel-{page}.png")))
+                            .unwrap();
+                    let mut encoder = png::Encoder::new(file, snap.width(), snap.height());
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder
+                        .write_header()
+                        .unwrap()
+                        .write_image_data(snap.as_bytes())
+                        .unwrap();
+                }
+            }
+            ui.set_language("Rust".into());
+            ui.set_chance("NaN".into());
+            ui.invoke_save(false);
+            assert!(ui.get_failed());
+            ui.invoke_revert();
+            assert_eq!(ui.get_language(), "C++");
+            ui.set_language("Rust".into());
+            ui.invoke_save(false);
+            assert!(!ui.get_failed());
+            ui.invoke_toggle_pause();
+            ui.invoke_test();
+            done.send(()).unwrap();
+        })
+        .unwrap();
+        result.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(Config::load(&path).answer_language, "Rust");
+        assert!(matches!(commands.try_recv(), Ok(TrayCmd::TogglePause)));
+        let (tx, rx) = bounded(1);
+        for _ in 0..60 {
+            let tx = tx.clone();
+            weak.upgrade_in_event_loop(move |ui| {
+                if !ui.get_testing() {
+                    ui.window()
+                        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                    tx.send(ui.get_message().contains("连接成功")).unwrap();
+                }
+            })
+            .unwrap();
+            if let Ok(ok) = rx.recv_timeout(Duration::from_millis(100)) {
+                assert!(ok);
+                response.join().unwrap();
+                assert!(!app.sm.input_blocked());
+                panel.open(Some(1)).unwrap();
+                assert!(app.sm.input_blocked());
+                weak.upgrade_in_event_loop(|ui| {
+                    assert_eq!(ui.get_page(), 1);
+                    ui.invoke_save(true);
+                })
+                .unwrap();
+                assert!(matches!(
+                    tasks.recv_timeout(Duration::from_secs(3)),
+                    Ok(WorkerTask::Quit)
+                ));
+                assert!(app.restart.load(Ordering::Acquire));
+                panel.stop();
+                return;
+            }
+        }
+        panic!("连接测试超时");
+    }
+
+    #[test]
+    fn rejects_invalid_endpoints_and_timings() {
+        for url in [
+            "",
+            "file:///test",
+            "https://person:pass@example.com",
+            "http://test/?key=abc",
+        ] {
+            assert!(validate_url(url, "API").is_err());
+        }
+        for url in ["http://localhost:8000/v1", "https://example.com/v1/"] {
+            assert!(validate_url(url, "API").is_ok());
+        }
+        for bad in ["99", "100.5", "", "5001"] {
+            assert!(bounded_number(bad, 100, 5000, "延迟").is_err());
+        }
+        assert_eq!(bounded_number("100", 100, 5000, "延迟").unwrap(), 100);
+    }
+}

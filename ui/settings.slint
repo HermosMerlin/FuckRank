@@ -1,0 +1,310 @@
+import { Button, LineEdit, Switch } from "std-widgets.slint";
+
+component Label inherits Text {
+    color: #1d2a44;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Hint inherits Label {
+    color: #65748b;
+    font-size: 12px;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> title;
+    in property <image> glyph;
+    in property <bool> active;
+    callback clicked;
+    height: 40px;
+    border-radius: 8px;
+    background: active ? #e0eaff : touch.has-hover ? #ecf1f9 : transparent;
+    accessible-role: button;
+    accessible-label: title;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        Rectangle { width: 18px; Image { source: root.glyph; height: 18px; colorize: root.active ? #245bd4 : #53647e; } }
+        Label { text: root.title; color: root.active ? #194fbe : #41536e; font-weight: root.active ? 600 : 400; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component Row inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    height: 48px;
+    HorizontalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.title; font-weight: 500; }
+            if root.note != "": Hint { text: root.note; }
+        }
+        @children
+    }
+}
+
+component Rule inherits Rectangle { height: 1px; background: #e7ecf3; }
+component Box inherits Rectangle {
+    background: white;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #dde5ef;
+    VerticalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        @children
+    }
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> enabled: true;
+    input := LineEdit {
+        width: parent.width;
+        height: 34px;
+        input-type: root.input-type;
+        enabled: root.enabled;
+        placeholder-text: root.placeholder-text;
+    }
+}
+
+component KeyCap inherits Rectangle {
+    in property <string> keys;
+    width: 124px;
+    Rectangle {
+        background: #f5f7fb;
+        border-color: #dfe5ef;
+        border-width: 1px;
+        border-radius: 6px;
+        height: 28px;
+        Label { text: root.keys; horizontal-alignment: center; font-size: 13px; font-weight: 600; }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "fuckRank · 控制面板";
+    icon: @image-url("icons/cloud.svg");
+    width: 772px;
+    height: 574px;
+    background: #fcfdff;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 14px;
+    in property <string> version;
+    in property <string> status;
+    in property <string> detail;
+    in property <color> indicator;
+    in property <string> running-model;
+    in property <string> running-language;
+    in property <string> running-output;
+    in property <bool> running-ocr;
+    in property <bool> paused;
+    in-out property <int> page;
+    in-out property <string> endpoint;
+    in-out property <string> api-key;
+    in-out property <string> model;
+    in-out property <bool> passive;
+    in-out property <string> language;
+    in-out property <bool> automatic;
+    in-out property <bool> optimized;
+    in-out property <bool> auto-brace;
+    in-out property <string> delay;
+    in-out property <bool> jitter;
+    in-out property <string> jitter-range;
+    in-out property <bool> long-pause;
+    in-out property <string> chance;
+    in-out property <string> pause-min;
+    in-out property <string> pause-max;
+    in-out property <bool> watch;
+    in-out property <string> interval;
+    in-out property <bool> ocr;
+    in-out property <string> ocr-endpoint;
+    in-out property <string> ocr-key;
+    in-out property <string> message;
+    in-out property <bool> failed;
+    in-out property <bool> testing;
+    callback save(bool);
+    callback test;
+    callback revert;
+    callback open-files(bool);
+    callback toggle-pause;
+
+    Rectangle {
+        x: 0;
+        width: 174px;
+        background: #f3f6fb;
+        VerticalLayout {
+            padding: 14px;
+            padding-top: 25px;
+            padding-bottom: 19px;
+            spacing: 5px;
+            HorizontalLayout {
+                height: 39px;
+                padding-left: 6px;
+                spacing: 8px;
+                Image { source: @image-url("icons/cloud.svg"); width: 34px; height: 34px; }
+                Label { text: "fuckRank"; font-size: 19px; font-weight: 700; }
+            }
+            Rectangle { height: 19px; }
+            NavItem { title: "概览"; glyph: @image-url("icons/home.svg"); active: root.page == 0; clicked => { root.page = 0; } }
+            NavItem { title: "模型连接"; glyph: @image-url("icons/model.svg"); active: root.page == 1; clicked => { root.page = 1; } }
+            NavItem { title: "输出设置"; glyph: @image-url("icons/keyboard.svg"); active: root.page == 2 || root.page == 4; clicked => { root.page = 2; } }
+            NavItem { title: "监听与识别"; glyph: @image-url("icons/tune.svg"); active: root.page == 3; clicked => { root.page = 3; } }
+            Rectangle {}
+            NavItem { title: "运行日志"; glyph: @image-url("icons/log.svg"); clicked => { root.open-files(true); } }
+            NavItem { title: "程序目录"; glyph: @image-url("icons/folder.svg"); clicked => { root.open-files(false); } }
+            Rectangle { height: 7px; }
+            Hint { text: "v" + root.version + "  ·  Made with Slint"; font-size: 11px; horizontal-alignment: center; }
+        }
+    }
+    Rectangle { x: 173px; width: 1px; background: #e4eaf3; }
+    VerticalLayout {
+        x: 174px; width: parent.width - 174px;
+        padding-left: 28px; padding-right: 28px;
+        padding-top: 18px; padding-bottom: 16px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 40px;
+            Label {
+                font-size: 23px; font-weight: 700;
+                text: root.page == 0 ? "概览" : root.page == 1 ? "模型连接" : root.page == 2 ? "输出设置" : root.page == 3 ? "监听与识别" : "输入节奏";
+            }
+            Hint { text: "面板打开时，热键与剪贴板监听暂停"; horizontal-alignment: right; }
+        }
+        if root.page == 0: VerticalLayout {
+            spacing: 14px;
+            Rectangle {
+                height: 106px;
+                background: @linear-gradient(110deg, #e9f2ff, #edf2ff);
+                border-radius: 13px;
+                HorizontalLayout {
+                    padding: 20px; spacing: 14px;
+                    VerticalLayout {
+                        alignment: center; spacing: 7px;
+                        HorizontalLayout {
+                            spacing: 9px;
+                            Rectangle { width: 11px; Rectangle { height: 11px; border-radius: 6px; background: root.indicator; } }
+                            Label { text: root.status; font-size: 19px; font-weight: 600; }
+                        }
+                        Label { text: root.detail; color: #4f6583; font-size: 13px; }
+                    }
+                    Rectangle { width: 104px; Button { height: 34px; text: root.paused ? "恢复服务" : "暂停服务"; clicked => { root.toggle-pause(); } } }
+                }
+            }
+            Box {
+                Row { title: "当前模型"; Label { text: root.running-model; horizontal-alignment: right; max-width: 320px; } }
+                Rule {}
+                Row { title: "代码输出"; Label { text: root.running-language + "  ·  " + root.running-output; horizontal-alignment: right; max-width: 320px; } }
+            }
+            Box {
+                Row { title: "请求答案 / 停止输入"; note: "选中目标窗口后使用"; KeyCap { keys: "Ctrl + Alt + G"; } }
+                Rule {}
+                Row { title: "截屏识题"; note: root.running-ocr ? "识别主屏幕中的题目" : "已关闭"; KeyCap { keys: "Ctrl + Shift + V"; } }
+            }
+            Rectangle {}
+        }
+        if root.page == 1: VerticalLayout {
+            spacing: 12px;
+            Box {
+                Row { title: "API 地址"; Field { width: 370px; text <=> root.endpoint; placeholder-text: "https://api.openai.com/v1"; } }
+                Rule {}
+                Row { title: "API 密钥"; Field { width: 370px; text <=> root.api-key; input-type: password; placeholder-text: "输入密钥"; } }
+                Rule {}
+                Row { title: "模型名称"; Field { width: 370px; text <=> root.model; placeholder-text: "填写服务商提供的模型 ID"; } }
+            }
+            Box {
+                Row { title: "跳过启动探活"; note: "适用于不支持 /models 的接口"; Switch { checked <=> root.passive; } }
+                Rule {}
+                Row {
+                    title: "测试当前填写的地址和密钥"; note: "只请求 /models，不发送题目或截图";
+                    Rectangle { width: 114px; Button { height: 34px; text: root.testing ? "正在连接…" : "测试连接"; enabled: !root.testing; clicked => { root.test(); } } }
+                }
+            }
+            Hint { text: "密钥保存在本机 config.json 中。分享便携版时请只发送 EXE。"; }
+            Rectangle {}
+        }
+        if root.page == 2: VerticalLayout {
+            spacing: 12px;
+            Box {
+                Row { title: "答案语言"; Field { width: 205px; text <=> root.language; placeholder-text: "C++"; } }
+                Rule {}
+                Row { title: "自动输入代码"; note: root.automatic ? "生成后自动逐字输出" : "按 A–Z 逐字输入，Esc 终止"; Switch { checked <=> root.automatic; } }
+                Rule {}
+                Row { title: "优化缩进"; note: "去掉行首空白，交由编辑器缩进"; Switch { checked <=> root.optimized; } }
+                Rule {}
+                Row { title: "处理自动补全的大括号"; note: "删除编辑器自动插入的右括号"; Switch { checked <=> root.auto-brace; } }
+            }
+            Box {
+                Row {
+                    title: "自动输入节奏"; note: "调整输入间隔、随机抖动和换行停顿";
+                    Rectangle { width: 114px; Button { height: 34px; text: "调整节奏…"; clicked => { root.page = 4; } } }
+                }
+            }
+            Hint { text: "填空题始终按 F 逐空输入，单选和判断题只显示托盘提示。"; }
+            Rectangle {}
+        }
+        if root.page == 4: VerticalLayout {
+            spacing: 12px;
+            Box {
+                Row { title: "输入间隔（毫秒）"; Field { width: 164px; input-type: number; text <=> root.delay; } }
+                Rule {}
+                Row { title: "随机抖动范围（± 毫秒）"; Field { width: 164px; enabled: root.jitter; input-type: number; text <=> root.jitter-range; } Switch { checked <=> root.jitter; } }
+            }
+            Box {
+                Row { title: "换行时随机长停顿"; Switch { checked <=> root.long-pause; } }
+                Rule {}
+                Row { title: "停顿概率"; note: "输入 0 到 1 的数，例如 0.3 表示 30%"; Field { width: 164px; enabled: root.long-pause; text <=> root.chance; } }
+                Rule {}
+                Row { title: "最短停顿（毫秒）"; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-min; } }
+                Rule {}
+                Row { title: "最长停顿（毫秒）"; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-max; } }
+            }
+            HorizontalLayout {
+                height: 32px;
+                Button { text: "返回输出设置"; clicked => { root.page = 2; } }
+                Rectangle {}
+            }
+            Rectangle {}
+        }
+        if root.page == 3: VerticalLayout {
+            spacing: 12px;
+            Box {
+                Row { title: "剪贴板监听"; note: "自动发送新复制的内容进行题型判断"; Switch { checked <=> root.watch; } }
+                Rule {}
+                Row { title: "轮询间隔（毫秒）"; note: "最小 100 毫秒"; Field { enabled: root.watch; width: 164px; input-type: number; text <=> root.interval; } }
+            }
+            Box {
+                Row { title: "截屏 OCR"; note: "按 Ctrl + Shift + V 将主屏截图发送至识别接口"; Switch { checked <=> root.ocr; } }
+                Rule {}
+                Row { title: "OCR 地址"; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-endpoint; } }
+                Rule {}
+                Row { title: "OCR 密钥"; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-key; input-type: password; placeholder-text: "留空则复用模型密钥"; } }
+            }
+            Hint { text: "请确认接口可信，避免复制或截取包含敏感信息的内容。"; }
+            Rectangle {}
+        }
+        Rule {}
+        Label {
+            height: 32px;
+            color: root.failed ? #b33126 : root.message == "" ? #62728c : #14684e;
+            font-size: 13px;
+            wrap: word-wrap;
+            text: root.message == "" ? "修改重启后生效。关闭窗口会返回托盘。" : root.message;
+        }
+        HorizontalLayout {
+            height: 34px; spacing: 10px;
+            Button { text: "撤销修改"; clicked => { root.revert(); } }
+            Rectangle {}
+            Button { text: "保存"; clicked => { root.save(false); } }
+            Button { text: "保存并重启"; primary: true; clicked => { root.save(true); } }
+        }
+    }
+}

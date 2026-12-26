@@ -239,6 +239,9 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         return None;
     }
     let ctx = HOOK_CTX.get()?;
+    if ctx.sm.input_blocked() {
+        return None;
+    }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     let message = wparam.0 as u32;
     let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;

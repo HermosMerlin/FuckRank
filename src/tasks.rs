@@ -30,6 +30,7 @@ pub enum WorkerTask {
 /// 投递给托盘线程的命令。
 #[derive(Debug, Clone)]
 pub enum TrayCmd {
+    TogglePause,
     SetState(State),
     SetAnswer(Option<Answer>),
     FillProgress { total: usize, remaining: usize },

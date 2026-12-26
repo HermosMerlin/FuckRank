@@ -21,6 +21,7 @@ use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 /// 比较剪贴板快照。返回发生变化且非空的新内容，并更新 `last_seen`。
 pub fn detect_change(last_seen: &mut String, snapshot: &str) -> Option<String> {
@@ -134,12 +135,20 @@ pub fn run(
     }
 
     let mut read_failures: u64 = 0;
+    let mut input_guard = 0;
     while running.load(Ordering::Relaxed) {
         std::thread::sleep(interval);
         if !running.load(Ordering::Relaxed) {
             break;
         }
 
+        let guard = sm.input_guard();
+        if guard != input_guard {
+            held = None;
+        }
+        if sm.input_blocked() {
+            continue;
+        }
         // 状态恢复 READY：处理启动后、就绪前暂存的内容。
         if sm.state() == State::Ready {
             if let Some(text) = held.take() {
@@ -157,6 +166,16 @@ pub fn run(
             }
         }
 
+        // 序号未变时无需读取用户在面板中复制的内容。拿不到序号时保守重建基线。
+        let mut rebase = false;
+        if input_guard != guard {
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            let resume = sm.resume_sequence();
+            if sequence != 0 && sequence == resume {
+                continue;
+            }
+            rebase = sequence == 0 || resume == 0;
+        }
         let snapshot = match try_paste_result() {
             Ok(text) => {
                 if read_failures > 0 {
@@ -180,6 +199,14 @@ pub fn run(
             }
         };
 
+        if guard != sm.input_guard() {
+            continue;
+        }
+        input_guard = guard;
+        if rebase {
+            *last_clip.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+            continue;
+        }
         let action = {
             let mut guard = match last_clip.lock() {
                 Ok(g) => g,
