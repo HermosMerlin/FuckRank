@@ -1,0 +1,147 @@
+import { ScrollView } from "std-widgets.slint";
+
+// 当前值由表单持有。展开时方向键只移动高亮，确认后才修改设置。
+export component Dropdown inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <length> menu-width: root.width;
+    callback selected(int);
+    private property <int> cursor;
+    private property <length> row-height: 34px;
+    private property <int> rows: min(6, root.model.length);
+    private property <string> value: root.current-index < 0 ? "请选择" : root.model[root.current-index];
+
+    forward-focus: field;
+    accessible-role: combobox;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-value: root.value;
+    accessible-action-expand => { root.open(); }
+
+    function open() {
+        if root.model.length > 0 && !popup.is-open {
+            root.cursor = max(0, root.current-index);
+            field.focus();
+            popup.show();
+        }
+    }
+
+    function choose(index: int) {
+        if popup.is-open { popup.close(); }
+        if index >= 0 && index < root.model.length && index != root.current-index {
+            root.selected(index);
+        }
+    }
+
+    field := FocusScope {
+        height: 34px;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.open();
+            } else if event.text == Key.DownArrow {
+                root.choose(min(root.current-index + 1, root.model.length - 1));
+            } else if event.text == Key.UpArrow {
+                root.choose(max(root.current-index - 1, 0));
+            } else { return reject; }
+            return accept;
+        }
+
+        Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            background: touch.has-hover || popup.is-open ? #353b49 : #2d323e;
+            border-color: popup.is-open || field.has-focus ? #89b6ff : touch.has-hover ? #64738f : #464d5e;
+            HorizontalLayout {
+                padding-left: 11px; padding-right: 10px; spacing: 8px;
+                Text {
+                    text: root.value; color: root.current-index < 0 ? #aeb7ca : #f1f3fa;
+                    vertical-alignment: center; overflow: elide;
+                }
+                Image {
+                    width: 15px; source: @image-url("icons/chevron.svg");
+                    colorize: popup.is-open ? #a6c4ff : #bcc7dc;
+                    transform-rotation: popup.is-open ? 180deg : 0deg;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open(); }
+            scroll-event(event) => {
+                if !field.has-focus || abs(event.delta-y) < 2px { return reject; }
+                root.choose(root.current-index + (event.delta-y < 0px ? 1 : -1));
+                return accept;
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: field.y + field.height + 4px;
+        width: root.menu-width;
+        height: root.rows * root.row-height + 12px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+
+        Rectangle {
+            background: #252b37;
+            border-color: #4a566e;
+            border-width: 1px;
+            border-radius: 9px;
+        }
+        keys := FocusScope {
+            function move-to(index: int) {
+                root.cursor = clamp(index, 0, root.model.length - 1);
+                let top = root.cursor * root.row-height;
+                list.content-y = clamp(list.content-y, -top, list.height - root.row-height - top);
+            }
+            key-pressed(event) => {
+                if event.text == Key.UpArrow { self.move-to(root.cursor - 1); }
+                else if event.text == Key.DownArrow { self.move-to(root.cursor + 1); }
+                else if event.text == Key.Home { self.move-to(0); }
+                else if event.text == Key.End { self.move-to(root.model.length - 1); }
+                else if event.text == Key.Return || event.text == Key.Space { root.choose(root.cursor); }
+                else if event.text == Key.Escape { popup.close(); }
+                else { return reject; }
+                return accept;
+            }
+
+            list := ScrollView {
+                x: 6px; y: 6px;
+                width: parent.width - 12px; height: parent.height - 12px;
+                content-width: self.width;
+                content-height: root.model.length * root.row-height;
+                content-y: -max(0, root.current-index - root.rows + 1) * root.row-height;
+                horizontal-scrollbar-policy: always-off;
+                for value[index] in root.model: Rectangle {
+                    property <bool> chosen: index == root.current-index;
+                    y: index * root.row-height;
+                    width: list.width - (root.model.length > root.rows ? 14px : 0px);
+                    height: root.row-height;
+                    border-radius: 5px;
+                    background: chosen ? #2b4167 : hover.has-hover ? #393f4e : transparent;
+                    border-width: 1px;
+                    border-color: root.cursor == index && !chosen ? #82acfa : transparent;
+                    accessible-role: list-item;
+                    accessible-label: value;
+                    accessible-item-selected: chosen;
+                    accessible-item-selectable: true;
+                    accessible-item-index: index;
+                    accessible-action-default => { root.choose(index); }
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px; spacing: 8px;
+                        Text {
+                            text: value; vertical-alignment: center; overflow: elide;
+                            color: index == root.current-index ? #bcd5ff : #e3e9f5;
+                        }
+                        if index == root.current-index: Image { source: @image-url("icons/check.svg"); width: 15px; }
+                    }
+                    hover := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.choose(index); }
+                    }
+                }
+            }
+        }
+    }
+}

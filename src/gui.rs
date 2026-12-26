@@ -503,6 +503,11 @@ fn create_window(
         .select()?;
     let ui = SettingsWindow::new()?;
     ui.set_deepseek_url(DEEPSEEK_URL.into());
+    ui.on_model_index(|ids, model| {
+        ids.iter()
+            .position(|id| id == model)
+            .map_or(-1, |i| i as i32)
+    });
     ui.on_same_languages(|current, saved| current.iter().eq(saved.iter()));
     let config = &shared.config;
     fill(&ui, config);
@@ -663,6 +668,58 @@ mod tests {
             .dispatch_event(WindowEvent::PointerReleased { position, button });
     }
 
+    fn key(ui: &SettingsWindow, key: slint::platform::Key) {
+        use slint::platform::WindowEvent;
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+
+    fn check_dropdowns(ui: &SettingsWindow) {
+        use slint::platform::Key;
+        ui.set_page(2);
+        click(ui, 420., 96.);
+        snapshot(ui, 10);
+        key(ui, Key::DownArrow);
+        key(ui, Key::Escape);
+        assert_eq!(ui.get_language(), "C++");
+        assert!(!ui.get_can_revert());
+        click(ui, 420., 96.);
+        key(ui, Key::End);
+        key(ui, Key::Return);
+        assert_eq!(ui.get_language(), "Python");
+        assert_eq!(ui.get_edit_count(), 1);
+        click(ui, 420., 96.);
+        click(ui, 420., 174.);
+        assert_eq!(ui.get_language(), "C++");
+        assert!(!ui.get_can_revert());
+
+        ui.set_page(5);
+        click(ui, 605., 96.);
+        snapshot(ui, 11);
+        key(ui, Key::DownArrow);
+        key(ui, Key::Escape);
+        assert_eq!(ui.get_log_index(), 0);
+
+        ui.set_page(1);
+        let ids = (1..=12).map(|i| format!("model-{i}")).collect();
+        apply_models(ui, ids, 10, true);
+        click(ui, 460., 242.);
+        key(ui, Key::End);
+        snapshot(ui, 12);
+        key(ui, Key::Return);
+        assert_eq!(ui.get_model(), "model-12");
+        click(ui, 465., 96.);
+        snapshot(ui, 13);
+        click(ui, 455., 139.);
+        assert!(!ui.get_custom());
+        assert!(ui.get_api_key().is_empty());
+        ui.set_page(0);
+        ui.invoke_revert();
+        assert!(!ui.get_can_revert());
+    }
+
     fn check_form_changes(ui: &SettingsWindow) {
         assert!(!ui.get_can_revert());
         // 未修改时实际点击灰色按钮不会触发还原。
@@ -776,6 +833,7 @@ mod tests {
                 }
             }
             check_form_changes(&ui);
+            check_dropdowns(&ui);
             ui.set_page(5);
             ui.invoke_clear_log();
             assert!(!ui.get_failed());
@@ -783,7 +841,9 @@ mod tests {
             assert_eq!(std::fs::metadata(&log_file).unwrap().len(), 0);
             assert_eq!(ui.get_log_index(), 0);
             ui.set_api_key("".into());
-            ui.invoke_change_log_level(1);
+            click(&ui, 605., 96.);
+            click(&ui, 605., 174.);
+            assert_eq!(ui.get_log_index(), 1);
             assert_eq!(ui.get_edit_count(), 1);
             let after = Config::load(&config_file);
             assert_eq!(after.log_level, "warn");
@@ -793,8 +853,8 @@ mod tests {
             let mut external = after.clone();
             external.log_level = "off".into();
             external.save_changes(&config_file, &after).unwrap();
-            ui.set_log_index(2);
-            ui.invoke_change_log_level(2);
+            click(&ui, 605., 96.);
+            click(&ui, 605., 208.);
             assert!(ui.get_failed());
             assert_eq!(ui.get_log_index(), 1);
             assert_eq!(log::max_level(), log::LevelFilter::Warn);
@@ -832,7 +892,8 @@ mod tests {
             assert_eq!(ui.get_delay(), "150");
             assert!(!ui.get_can_revert());
             ui.invoke_toggle_pause();
-            ui.set_page(1);
+            click(&ui, 86., 158.);
+            assert_eq!(ui.get_page(), 1);
             done.send(()).unwrap();
         })
         .unwrap();
@@ -844,8 +905,8 @@ mod tests {
         for _ in 0..60 {
             let tx = tx.clone();
             weak.upgrade_in_event_loop(move |ui| {
-                if !ui.get_testing() {
-                    assert_eq!(ui.get_models().row_count(), 1);
+                if !ui.get_testing() && !ui.get_probe_status().is_empty() {
+                    assert_eq!(ui.get_models().row_count(), 1, "{}", ui.get_probe_status());
                     ui.invoke_save(false);
                     assert_eq!(ui.get_models().row_count(), 1);
                     ui.window()

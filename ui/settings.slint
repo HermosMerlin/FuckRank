@@ -1,4 +1,5 @@
-import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Dropdown } from "dropdown.slint";
 
 component Label inherits Text {
     color: #f1f3fa;
@@ -200,6 +201,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> custom;
     in property <string> deepseek-url;
     in-out property <[string]> models;
+    pure callback model-index([string], string) -> int;
     in-out property <int> revision;
     in-out property <bool> manual-id;
     in-out property <string> probe-status;
@@ -404,18 +406,16 @@ export component SettingsWindow inherits Window {
             Box {
                 Row {
                     title: "服务商"; modified: root.custom-modified;
-                    Rectangle { width: 360px; ComboBox {
-                        width: parent.width; height: 34px;
+                    Dropdown {
+                        width: 360px; accessible-label: "服务商";
                         model: ["DeepSeek", "自定义 OpenAI 兼容接口"];
                         current-index: root.custom ? 1 : 0;
-                        selected(value) => {
-                            if (value != "DeepSeek") != root.custom {
-                                root.custom = value != "DeepSeek";
-                                root.endpoint = root.custom ? "" : root.deepseek-url;
-                                root.change-address();
-                            }
+                        selected(index) => {
+                            root.custom = index == 1;
+                            root.endpoint = root.custom ? "" : root.deepseek-url;
+                            root.change-address();
                         }
-                    } }
+                    }
                 }
                 if root.custom: Rule {}
                 if root.custom: Row {
@@ -427,12 +427,12 @@ export component SettingsWindow inherits Window {
                 Rule {}
                 Row {
                     title: "模型 ID"; modified: root.model-modified;
-                    if root.models.length > 0: Rectangle { width: 238px; ComboBox {
-                        width: parent.width; height: 34px;
+                    if root.models.length > 0: Dropdown {
+                        width: 238px; menu-width: 360px; accessible-label: "模型 ID";
                         model: root.models;
-                        current-value: root.model;
-                        selected(value) => { root.model = value; }
-                    } }
+                        current-index: root.model-index(root.models, root.model);
+                        selected(index) => { root.model = root.models[index]; }
+                    }
                     if root.models.length == 0: Field { width: 238px; enabled: root.manual-id; text <=> root.model; placeholder-text: root.manual-id ? "输入模型 ID" : "等待获取模型"; }
                     Rectangle { width: 108px; Button { width: parent.width; height: 34px; text: root.testing ? "检测中…" : "刷新并测试"; enabled: !root.testing; clicked => { root.lookup(true); } } }
                 }
@@ -450,10 +450,12 @@ export component SettingsWindow inherits Window {
             Box {
                 Row {
                     title: "答案语言"; modified: root.language-modified;
-                    if !root.adding: Rectangle { width: 210px; ComboBox {
-                        width: parent.width; height: 34px;
-                        model: root.languages; current-index <=> root.language-index;
-                    } }
+                    if !root.adding: Dropdown {
+                        width: 210px; accessible-label: "答案语言";
+                        model: root.languages;
+                        current-index: root.language-index;
+                        selected(index) => { root.language-index = index; }
+                    }
                     if root.adding: Field { width: 210px; text <=> root.new-language; placeholder-text: "例如 Rust 2024"; }
                     Rectangle { width: 82px; Button { height: 34px; text: root.adding ? "确认添加" : "添加…";
                         clicked => { if root.adding { root.edit-language(true); } else {root.new-language = ""; root.adding = true;} }
@@ -526,12 +528,12 @@ export component SettingsWindow inherits Window {
                 Row {
                     title: "日志级别";
                     note: "选择后自动保存，立即生效";
-                    Rectangle { width: 242px; ComboBox {
-                        width: parent.width; height: 34px;
+                    Dropdown {
+                        width: 242px; accessible-label: "日志级别";
                         model: ["ERROR · 仅错误（默认）", "WARN · 警告及以上", "INFO · 信息及以上", "DEBUG · 调试及以上", "TRACE · 全部记录", "OFF · 关闭日志"];
-                        current-index <=> root.log-index;
-                        selected(_) => { root.change-log-level(self.current-index); }
-                    } }
+                        current-index: root.log-index;
+                        selected(index) => { root.change-log-level(index); }
+                    }
                 }
                 Rule {}
                 Row {
