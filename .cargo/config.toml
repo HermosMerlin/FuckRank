@@ -1,0 +1,3 @@
+# 将 MSVC 运行库静态链接进便携版，避免依赖目标机器上的 VCRUNTIME140.dll。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
