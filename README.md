@@ -13,13 +13,17 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 - 可调打字延迟、抖动、长停顿、缩进模式和编辑器自动补全大括号处理。
 - 强制重置会立即作废在途请求和输出。
 
-## 环境要求
+## 便携版快速开始
 
-- Windows 10/11
-- Rust（MSVC toolchain）
-- 一个 OpenAI 兼容 API（`base_url`、`model`、`api_key`）
+1. 将 `fuckRank.exe` 放在 Windows 10/11 上可写的文件夹里，双击即可启动。发布版不弹控制台，无需安装 Rust 或运行脚本。
+2. 首次运行会在 EXE 旁生成 `config.json` 和 `runtime.log`。右键托盘图标选择“退出”，在配置中填写兼容 OpenAI 的 `base_url`、`model` 和 `api_key`，再双击 EXE。
+3. 更新版本时先从托盘退出，再替换 EXE。分发给他人时只发送 EXE，配置中可能包含两组明文密钥，日志也请留在本机。
 
-## 构建
+**从旧版升级**：在仓库根目录运行 `build.bat`，然后双击根目录的 `fuckRank.exe`，即可沿用原配置和日志。原来指向 VBS 的快捷方式请改为直接指向这个 EXE。
+
+## 从源码构建
+
+需要 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK（含资源编译器 `rc.exe`）。
 
 ```bat
 cargo build --release
@@ -27,11 +31,11 @@ cargo build --release
 
 也可以直接运行 `build.bat`。如果 `cargo` 不在 `PATH`，它会到 `%USERPROFILE%\.rustup\toolchains\*\bin` 下查找。
 
-产物：`target\release\fuckRank.exe`。
+Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Cargo 包版本信息。`build.bat` 会额外把 EXE 复制到仓库根目录，不复制配置或日志。`run.bat` 会执行构建并启动根目录版本。
 
 ## 配置
 
-程序读取当前工作目录下的 `config.json`。文件不存在或为空白时会在首次启动自动生成模板；填好 `api_key` 后重启生效。若配置文件读取失败或 JSON 损坏，程序不会覆盖原文件，而是记录错误日志并回退默认配置。`config.json` 已加入 `.gitignore`，不要提交。
+程序只读取 **EXE 所在目录** 的 `config.json`，与启动时的工作目录无关。直接运行 `target\release\fuckRank.exe` 时会使用 `target\release` 里的配置。文件不存在或为空白时会自动生成模板，配置修改后重启生效。若配置文件读取失败或 JSON 损坏，程序会保留原文件、记录错误日志并回退默认配置。`config.json` 已加入 `.gitignore`，不要提交。
 
 ```json
 {
@@ -69,10 +73,7 @@ cargo build --release
 
 ## 使用
 
-```bat
-run.bat            :: 前台运行，直接看日志
-start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
-```
+程序将日志追加到 EXE 旁的 `runtime.log`，调试版还会输出到控制台。可在 EXE 所在目录用 PowerShell 运行 `Get-Content .\runtime.log -Encoding UTF8 -Tail 30 -Wait` 查看实时日志。日志打不开或托盘初始化失败时会弹窗提示并退出。
 
 程序启用单实例互斥限制：同一时刻只允许运行一个实例；若后台已有实例运行，再次启动会提示并退出，避免重复注册钩子或互相覆盖剪贴板。
 
@@ -174,6 +175,7 @@ cargo clippy --all-targets
 src/
 ├── main.rs / lib.rs
 ├── config.rs            配置加载与迁移
+├── logging.rs           文件日志与密钥遮盖
 ├── http.rs              HTTP 传输与错误信息处理
 ├── question_client.rs   题目客户端，共用配置与连接池
 ├── question_client/

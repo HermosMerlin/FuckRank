@@ -50,15 +50,20 @@ fn next_progress(
     }
 }
 
-pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<WorkerTask>) {
+pub fn run(
+    rx: Receiver<TrayCmd>,
+    worker_tx: Sender<WorkerTask>,
+    started: Sender<Result<(), String>>,
+) {
     let menu = Menu::new();
     let reset_item = MenuItem::new("强制重置为空闲", true, None);
     let quit_item = MenuItem::new("退出", true, None);
     let separator = PredefinedMenuItem::separator();
 
-    let _ = menu.append(&reset_item);
-    let _ = menu.append(&separator);
-    let _ = menu.append(&quit_item);
+    if let Err(e) = menu.append_items(&[&reset_item, &separator, &quit_item]) {
+        let _ = started.send(Err(format!("创建托盘菜单失败: {e}")));
+        return;
+    }
     let reset_id = reset_item.id().clone();
     let quit_id = quit_item.id().clone();
 
@@ -75,18 +80,22 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
     {
         Ok(tray) => tray,
         Err(e) => {
-            log::error!("创建托盘图标失败: {e}");
+            let _ = started.send(Err(format!("创建托盘图标失败: {e}")));
             return;
         }
     };
+    if started.send(Ok(())).is_err() {
+        return;
+    }
+    drop(started);
 
     loop {
         // 菜单点击
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == reset_id {
-                let _ = reset_tx.send(WorkerTask::ForceReset);
+                let _ = worker_tx.send(WorkerTask::ForceReset);
             } else if event.id == quit_id {
-                let _ = quit_tx.send(WorkerTask::Quit);
+                let _ = worker_tx.send(WorkerTask::Quit);
             }
         }
 

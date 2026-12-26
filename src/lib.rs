@@ -33,6 +33,8 @@ pub mod hotkey;
 #[cfg(windows)]
 pub mod http;
 #[cfg(windows)]
+mod logging;
+#[cfg(windows)]
 mod pta;
 #[cfg(windows)]
 pub mod question_client;

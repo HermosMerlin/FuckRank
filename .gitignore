@@ -13,6 +13,7 @@ runtime.log
 
 # 敏感配置（用户自行填写）
 config.json
+config.json.tmp
 
 # IDE
 .vscode/
@@ -46,3 +47,4 @@ COPILOT.md
 
 # Rust build output
 target/
+/fuckRank.exe

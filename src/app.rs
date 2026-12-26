@@ -8,7 +8,7 @@ use crate::state::{State, StateMachine};
 use crate::tasks::{TrayCmd, WorkerTask};
 use crate::tray;
 use crate::worker::{self, Shared};
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{bounded, unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,14 +39,14 @@ fn acquire_instance_mutex(name: PCWSTR) -> Result<InstanceMutex, String> {
 
 pub fn run() -> Result<(), String> {
     let _instance_guard = acquire_instance_mutex(w!("Local\\fuckRank-single-instance"))?;
+
+    // 快捷方式、资源管理器和命令行可能使用不同的工作目录。
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件: {e}"))?;
+    crate::logging::init(&exe.with_file_name("runtime.log"))?;
+    log::info!("fuckRank {} 启动中", env!("CARGO_PKG_VERSION"));
     crate::screenshot::enable_dpi_awareness();
-
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "?".to_string());
-    log::info!("fuckRank (Rust) 启动中；工作目录: {cwd}");
-
-    let config = Config::load("config.json");
+    let config = Config::load(exe.with_file_name("config.json"));
+    crate::logging::set_secrets(&config)?;
     let sm = Arc::new(StateMachine::new());
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
     let (worker_tx, worker_rx) = unbounded::<WorkerTask>();
@@ -79,11 +79,12 @@ pub fn run() -> Result<(), String> {
         .main_tid
         .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
 
-    // 托盘线程
+    // 先确认托盘可用，避免没有退出入口的后台实例继续注册钩子。
     {
-        let reset_tx = worker_tx.clone();
-        let quit_tx = worker_tx.clone();
-        std::thread::spawn(move || tray::run(tray_rx, reset_tx, quit_tx));
+        let tx = worker_tx.clone();
+        let (started, status) = bounded(1);
+        std::thread::spawn(move || tray::run(tray_rx, tx, started));
+        status.recv().map_err(|_| "托盘线程在启动时意外退出")??;
     }
 
     // Worker 线程
