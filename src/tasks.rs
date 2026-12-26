@@ -6,12 +6,10 @@ use crate::state::State;
 /// 投递给 Worker 线程的任务。
 #[derive(Debug, Clone)]
 pub enum WorkerTask {
-    /// 热键 Ctrl+Alt+G 触发。
-    HandleHotkey,
     /// 热键 Ctrl+Shift+V 触发：截取主屏并走 DeepSeek OCR 识题。
     OcrCapture,
-    /// 发起一次请求。`None` 表示重新读取剪贴板；`Some(text)` 表示使用监听线程传来的文本。
-    Request(Option<String>),
+    /// 使用已提供的题目发起请求，不读取剪贴板。
+    Request(String),
     /// 新增：剪贴板监听检测到变化。立即进入 REQUESTING（黄色），
     /// 先让 LLM 判定题型，判定通过后再生成答案。
     AutoCheck(String),

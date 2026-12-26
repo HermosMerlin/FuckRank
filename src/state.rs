@@ -180,6 +180,8 @@ impl StateMachine {
         let old = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let old = guard.0;
+            // 丢弃健康检查前暂存的旧题，避免重置后重新派发。
+            self.input_guard.fetch_add(4, Ordering::Release);
             *guard = (State::Idle, false);
             old
         };

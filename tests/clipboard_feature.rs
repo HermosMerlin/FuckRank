@@ -126,7 +126,7 @@ fn fill_waits_for_input_in_both_modes_and_esc_clears_it() {
         let task = if mode == "manual" {
             WorkerTask::AutoCheck(question)
         } else {
-            WorkerTask::Request(Some(question))
+            WorkerTask::Request(question)
         };
         tx.send(task).unwrap();
         let wait = || rx.recv_timeout(Duration::from_secs(3)).unwrap();

@@ -177,7 +177,7 @@ export component SettingsWindow inherits Window {
                 font-size: 23px; font-weight: 700;
                 text: root.page == 0 ? "概览" : root.page == 1 ? "模型连接" : root.page == 2 ? "输出设置" : root.page == 3 ? "监听与识别" : "输入节奏";
             }
-            Hint { text: "面板打开时，热键与剪贴板监听暂停"; horizontal-alignment: right; }
+            Hint { text: "面板打开时暂停接题，仍可强制重置"; horizontal-alignment: right; }
         }
         if root.page == 0: VerticalLayout {
             spacing: 14px;
@@ -205,7 +205,7 @@ export component SettingsWindow inherits Window {
                 Row { title: "代码输出"; Label { text: root.running-language + "  ·  " + root.running-output; horizontal-alignment: right; max-width: 320px; } }
             }
             Box {
-                Row { title: "请求答案 / 停止输入"; note: "选中目标窗口后使用"; KeyCap { keys: "Ctrl + Alt + G"; } }
+                Row { title: "全局强制重置"; note: "取消当前任务，清空答案并重新检测连接"; KeyCap { keys: "Ctrl + Alt + G"; } }
                 Rule {}
                 Row { title: "截屏识题"; note: root.running-ocr ? "识别主屏幕中的题目" : "已关闭"; KeyCap { keys: "Ctrl + Shift + V"; } }
             }

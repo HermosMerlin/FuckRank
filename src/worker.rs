@@ -6,7 +6,6 @@
 //!   - 强制重置递增 epoch，令在途请求/输出作废，且不会阻塞新请求。
 
 use crate::answer::{parse_answer, Answer, AnswerKind, FillQuestion};
-use crate::clipboard::{paste_with_retry, PasteError};
 use crate::config::Config;
 use crate::question_client::QuestionClient;
 use crate::state::{State, StateMachine};
@@ -152,26 +151,7 @@ impl Shared {
     // 业务动作
     // -----------------------------------------------------------------------
 
-    pub fn handle_hotkey(self: &Arc<Self>) {
-        let (epoch, kind, has_cached) = {
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            let ws = self.lock_ws();
-            (
-                self.current_epoch(),
-                ws.answer.as_ref().map(|a| a.kind),
-                !ws.cached_answer.is_empty(),
-            )
-        };
-        match hotkey_action(self.sm.state(), kind, has_cached, &self.config.typing_mode) {
-            HotkeyAction::Request => self.do_request(None),
-            HotkeyAction::StartManual => self.start_manual(epoch),
-            HotkeyAction::AutoType => self.do_type(epoch),
-            HotkeyAction::AbortTyping => self.abort_typing(),
-            HotkeyAction::Ignore => log::debug!("当前 {}，忽略热键", self.sm.state().name()),
-        }
-    }
-
-    pub fn do_request(self: &Arc<Self>, text: Option<String>) {
+    pub fn do_request(self: &Arc<Self>, text: String) {
         self.start_request(move |this, epoch| this.request_and_apply(epoch, text));
     }
 
@@ -264,7 +244,7 @@ impl Shared {
                     log::info!("截屏 OCR 已被强制重置取消");
                     return;
                 }
-                self.request_and_apply(epoch, Some(question));
+                self.request_and_apply(epoch, question);
             }
             Ok(None) => {
                 self.reject_request(epoch, "屏幕上未识别到题目");
@@ -287,7 +267,7 @@ impl Shared {
                     log::info!("自动检查已被强制重置取消");
                     return;
                 }
-                self.request_and_apply(epoch, Some(text));
+                self.request_and_apply(epoch, text);
             }
             Ok(class) => {
                 if FillQuestion::detect(&text).is_some() {
@@ -322,29 +302,7 @@ impl Shared {
         });
     }
 
-    fn request_and_apply(self: &Arc<Self>, epoch: u64, text: Option<String>) {
-        let text = match text {
-            Some(t) => t,
-            None => {
-                let t = match paste_with_retry(5, 0.05) {
-                    Ok(t) => t,
-                    Err(PasteError::Selection(msg)) => {
-                        self.reject_request(epoch, msg);
-                        return;
-                    }
-                    Err(PasteError::Read(msg)) => {
-                        self.fail_request(epoch, &msg);
-                        return;
-                    }
-                };
-                // 标记为已见，避免剪贴板监听线程对同一内容重复触发。
-                if let Ok(mut guard) = self.last_clip.lock() {
-                    *guard = t.clone();
-                }
-                t
-            }
-        };
-
+    fn request_and_apply(self: &Arc<Self>, epoch: u64, text: String) {
         if crate::clipboard::is_marker(&text) {
             // 标记是程序自己写的，不是题目：不要把它送给模型。
             log::warn!("剪贴板内容是程序标记，不发起请求；请先复制题目");
@@ -381,13 +339,13 @@ impl Shared {
 
         match parse_answer(&raw, &text) {
             None => {
-                // 协议不匹配时保持就绪，不打字，可再按热键重试。
+                // 协议不匹配时保持就绪，不打字，可重新复制或截屏重试。
                 if let Some(fill) = FillQuestion::detect(&text) {
                     let count = fill.count();
                     let reason = if count == 0 {
                         "未找到空位，请复制带有占位符的完整题目".to_owned()
                     } else {
-                        format!("未取得 {count} 空的有效答案，请连同题干复制或按热键重试")
+                        format!("未取得 {count} 空的有效答案，请连同题干重新复制或截屏")
                     };
                     self.reject_request(epoch, &reason);
                     return;
@@ -543,47 +501,6 @@ impl Shared {
             .unwrap_or(false);
         if finished_cleanly {
             self.write_clipboard_marker("答案输出完成");
-        }
-    }
-
-    /// 输出中再次按热键：终止模拟输出并回到空闲。
-    ///
-    /// 与托盘「强制重置」不同，这里只终止本次输出；回到 IDLE 后由健康检测
-    /// 线程重新拉回 READY，因此不会破坏「健康检测成功后常驻」的设计。
-    pub fn abort_typing(&self) {
-        let (transitioned, saved_layout) = {
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-
-            // 先作废在途输出：type_text 的 cancel 闭包会尽快停止发送按键。
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-
-            // 手动输出模式没有后台线程，直接清空进度并取出保存的键盘布局。
-            let saved_layout = {
-                let mut ws = self.lock_ws();
-                ws.manual_chars.clear();
-                ws.manual_idx = 0;
-                ws.manual_active = false;
-                ws.manual_layout.take()
-            };
-
-            let transitioned = if !self.sm.transition_from(State::Typing, State::Idle) {
-                // 输出刚好自然结束，状态已回到 READY：不要覆盖刚完成的答案。
-                log::info!("收到终止请求时输出已结束，忽略");
-                false
-            } else {
-                self.clear_answers();
-                let _ = self.tray.send(TrayCmd::SetAnswer(None));
-                let _ = self.tray.send(TrayCmd::SetState(State::Idle));
-                log::info!("输出已终止，回到空闲");
-                true
-            };
-            (transitioned, saved_layout)
-        };
-        if let Some(saved) = saved_layout {
-            restore_layout(saved);
-        }
-        if transitioned {
-            self.write_clipboard_marker("终止输出");
         }
     }
 
@@ -770,7 +687,6 @@ impl Shared {
 pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
     while let Ok(task) = rx.recv() {
         match task {
-            WorkerTask::HandleHotkey => shared.handle_hotkey(),
             WorkerTask::OcrCapture => shared.ocr_request(),
             WorkerTask::Request(text) => shared.do_request(text),
             WorkerTask::AutoCheck(text) => shared.auto_check(text),
@@ -787,43 +703,6 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
         }
     }
     log::info!("Worker 线程结束");
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum HotkeyAction {
-    Request,
-    StartManual,
-    AutoType,
-    /// 输出中再次按热键：终止本次模拟输出，回到空闲。
-    AbortTyping,
-    Ignore,
-}
-
-/// 纯决策：热键按下后应该做什么。
-pub fn hotkey_action(
-    state: State,
-    kind: Option<AnswerKind>,
-    has_cached: bool,
-    typing_mode: &str,
-) -> HotkeyAction {
-    match state {
-        State::Typing => HotkeyAction::AbortTyping,
-        State::Ready => {
-            if matches!(kind, Some(AnswerKind::Single) | Some(AnswerKind::Boolean)) {
-                // 单选题/判断题只显示，第二次热键重新请求，绝不打字
-                HotkeyAction::Request
-            } else if has_cached {
-                if typing_mode == "manual" {
-                    HotkeyAction::StartManual
-                } else {
-                    HotkeyAction::AutoType
-                }
-            } else {
-                HotkeyAction::Request
-            }
-        }
-        _ => HotkeyAction::Ignore,
-    }
 }
 
 /// 纯逻辑：手动模式取下一个字符。
@@ -896,70 +775,13 @@ mod tests {
             let (shared, _rx) = filling_worker();
             if end == State::Idle {
                 shared.type_next_blank(|_| true);
-                shared.abort_typing();
+                shared.force_reset();
             } else {
                 shared.type_next_blank(|_| false);
             }
             assert_eq!(shared.sm.snapshot(), (end, false));
             assert!(shared.answer().is_none());
             shared.type_next_blank(|_| panic!("终止后残留了答案"));
-        }
-    }
-
-    #[test]
-    fn hotkey_choice_re_requests() {
-        for kind in [AnswerKind::Single, AnswerKind::Boolean] {
-            assert_eq!(
-                hotkey_action(State::Ready, Some(kind), true, "manual"),
-                HotkeyAction::Request
-            );
-        }
-    }
-
-    #[test]
-    fn hotkey_code_manual_starts_manual() {
-        assert_eq!(
-            hotkey_action(State::Ready, Some(AnswerKind::Code), true, "manual"),
-            HotkeyAction::StartManual
-        );
-    }
-
-    #[test]
-    fn hotkey_code_auto_types() {
-        assert_eq!(
-            hotkey_action(State::Ready, Some(AnswerKind::Code), true, "auto"),
-            HotkeyAction::AutoType
-        );
-    }
-
-    #[test]
-    fn hotkey_ready_without_cache_requests() {
-        assert_eq!(
-            hotkey_action(State::Ready, None, false, "manual"),
-            HotkeyAction::Request
-        );
-    }
-
-    #[test]
-    fn hotkey_ignored_in_other_states() {
-        for state in [State::Idle, State::Requesting, State::Error] {
-            assert_eq!(
-                hotkey_action(state, Some(AnswerKind::Code), true, "manual"),
-                HotkeyAction::Ignore,
-                "state={}",
-                state.name()
-            );
-        }
-    }
-
-    #[test]
-    fn hotkey_during_typing_aborts() {
-        for typing_mode in ["manual", "auto"] {
-            assert_eq!(
-                hotkey_action(State::Typing, Some(AnswerKind::Code), true, typing_mode),
-                HotkeyAction::AbortTyping,
-                "mode={typing_mode}"
-            );
         }
     }
 

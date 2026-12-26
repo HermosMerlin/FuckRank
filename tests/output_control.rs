@@ -81,7 +81,7 @@ fn hotkey_during_typing_aborts_to_idle() {
     let (shared, sm, tx, tray_rx, handle) = start_worker();
 
     assert!(sm.transition(State::Typing));
-    tx.send(WorkerTask::HandleHotkey).unwrap();
+    tx.send(WorkerTask::ForceReset).unwrap();
 
     wait_for_state(&sm, State::Idle);
     assert!(shared.cached_answer().is_empty(), "终止后不应残留答案");
@@ -103,28 +103,34 @@ fn hotkey_during_typing_aborts_to_idle() {
 }
 
 #[test]
-fn hotkey_outside_typing_is_ignored() {
-    let (shared, sm, tx, tray_rx, handle) = start_worker();
-
-    // REQUESTING 下按热键：既不能终止，也不能触发新请求。
-    assert!(sm.transition(State::Requesting));
-    tx.send(WorkerTask::HandleHotkey).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(sm.state(), State::Requesting);
-    assert!(shared.cached_answer().is_empty());
-    assert!(tray_rx.try_recv().is_err(), "不应有新的托盘命令");
-
-    tx.send(WorkerTask::Quit).unwrap();
-    handle.join().unwrap();
+fn reset_clears_ready_requesting_and_error_without_network() {
+    for state in [State::Ready, State::Requesting, State::Error] {
+        let (shared, sm, tx, tray_rx, handle) = start_worker();
+        if state == State::Error {
+            assert!(sm.transition(State::Requesting));
+        }
+        if state != State::Ready {
+            assert!(sm.transition(state));
+        }
+        tx.send(WorkerTask::ForceReset).unwrap();
+        assert!(matches!(
+            tray_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TrayCmd::SetAnswer(None)
+        ));
+        wait_for_state(&sm, State::Idle);
+        assert!(shared.cached_answer().is_empty());
+        tx.send(WorkerTask::Quit).unwrap();
+        handle.join().unwrap();
+    }
 }
 
 #[test]
 fn marker_is_never_sent_to_the_model() {
     let (shared, sm, tx, tray_rx, handle) = start_worker();
 
-    tx.send(WorkerTask::Request(Some(
+    tx.send(WorkerTask::Request(
         "[[fuckRank-marker]] 123456".to_string(),
-    )))
+    ))
     .unwrap();
 
     // 必须完整经历一次 REQUESTING → READY，证明走了请求入口且被拦截。
@@ -188,10 +194,8 @@ fn force_reset_invalidates_in_flight_request() {
     });
     let (shared, sm, tx, tray_rx, handle) = start_worker_with(http, "manual");
 
-    tx.send(WorkerTask::Request(Some(
-        "写一个输出 hello 的程序".to_string(),
-    )))
-    .unwrap();
+    tx.send(WorkerTask::Request("写一个输出 hello 的程序".to_string()))
+        .unwrap();
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("请求线程应进入 HttpClient::request");

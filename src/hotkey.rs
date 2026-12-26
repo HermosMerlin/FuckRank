@@ -49,7 +49,7 @@ impl HookCtx {
             }
         }
         *last = Some(now);
-        let _ = self.tx.send(WorkerTask::HandleHotkey);
+        let _ = self.tx.send(WorkerTask::ForceReset);
     }
 
     fn trigger_ocr(&self) {
@@ -239,9 +239,6 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         return None;
     }
     let ctx = HOOK_CTX.get()?;
-    if ctx.sm.input_blocked() {
-        return None;
-    }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     let message = wparam.0 as u32;
     let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
@@ -257,6 +254,9 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
     }
 
+    if ctx.sm.input_blocked() {
+        return None;
+    }
     if ctx.ocr_enabled && !self_injected && kb.vkCode == VK_V.0 as u32 {
         let chord = is_keydown
             && is_ocr_hotkey(
@@ -409,6 +409,21 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_hotkey_always_dispatches_force_reset() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx = HookCtx {
+            sm: Arc::new(StateMachine::new()),
+            tx,
+            manual_mode: true,
+            ocr_enabled: true,
+            last_trigger: Mutex::new(None),
+            last_ocr_trigger: Mutex::new(None),
+        };
+        ctx.trigger();
+        assert!(matches!(rx.try_recv(), Ok(WorkerTask::ForceReset)));
+    }
 
     #[test]
     fn hotkey_requires_ctrl_alt_g() {

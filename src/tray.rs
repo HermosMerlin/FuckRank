@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_REMOVE,
 };
 
-pub const TITLE: &str = "fuckRank — Ctrl+Alt+G";
+pub const TITLE: &str = "fuckRank — Ctrl+Alt+G 强制重置";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FillProgress {
@@ -226,7 +226,7 @@ pub(crate) fn run(
                     State::Idle => "正在连接",
                     State::Ready => "已就绪 · 左键打开控制面板",
                     State::Requesting => "正在请求 · 任务结束后可打开面板",
-                    State::Typing => "正在输出 · 按 Ctrl+Alt+G 可终止",
+                    State::Typing => "正在输出 · 按 Ctrl+Alt+G 可重置",
                     State::Error => "连接异常",
                 };
                 format!("{TITLE}\n{status}")
@@ -296,8 +296,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_is_constant_and_matches_python() {
-        assert_eq!(TITLE, "fuckRank — Ctrl+Alt+G");
+    fn title_describes_reset() {
+        assert_eq!(TITLE, "fuckRank — Ctrl+Alt+G 强制重置");
     }
 
     #[test]

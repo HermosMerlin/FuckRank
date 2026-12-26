@@ -133,7 +133,7 @@ pub fn run() -> Result<(), String> {
         log::info!("截屏 OCR 模式未启用（config.json: ocr_enabled=false）");
     }
 
-    log::info!("fuckRank (Rust) 已启动，按 Ctrl+Alt+G 开始");
+    log::info!("fuckRank (Rust) 已启动，Ctrl+Alt+G 可强制重置");
     // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
     let res = hotkey::run(
         sm,
