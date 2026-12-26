@@ -106,7 +106,10 @@ pub fn run() -> Result<(), String> {
         let last_clip = last_clip.clone();
         let interval = config.clipboard_watch_interval_ms;
         log::info!("剪贴板监听配置: 间隔 {}ms", interval);
-        std::thread::spawn(move || clipboard_watch::run(sm, tx, interval, running, last_clip));
+        let tray = tray_tx.clone();
+        std::thread::spawn(move || {
+            clipboard_watch::run(sm, tx, tray, interval, running, last_clip)
+        });
     } else {
         log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
     }

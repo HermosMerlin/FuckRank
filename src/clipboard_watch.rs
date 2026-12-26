@@ -14,9 +14,9 @@
 //!   - `clipboard_watch_enabled`          总开关
 //!   - `clipboard_watch_interval_ms`      轮询间隔
 
-use crate::clipboard::{is_marker, try_paste_result};
+use crate::clipboard::{is_marker, try_paste_result, PasteError};
 use crate::state::{State, StateMachine};
-use crate::tasks::WorkerTask;
+use crate::tasks::{TrayCmd, WorkerTask};
 use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,7 @@ pub fn startup_action(text: &str) -> StartupAction {
 pub fn run(
     sm: Arc<StateMachine>,
     tx: Sender<WorkerTask>,
+    tray: Sender<TrayCmd>,
     interval_ms: u64,
     running: Arc<AtomicBool>,
     last_clip: Arc<Mutex<String>>,
@@ -169,6 +170,11 @@ pub fn run(
                 // 首次失败立刻提示，之后每分钟（约 40 次）提示一次，避免刷屏。
                 if read_failures == 1 || read_failures.is_multiple_of(40) {
                     log::warn!("读取剪贴板失败（连续 {read_failures} 次）: {e}");
+                    if let PasteError::Selection(msg) = e {
+                        if sm.state() == State::Ready {
+                            let _ = tray.send(TrayCmd::SetError(Some(msg.into())));
+                        }
+                    }
                 }
                 continue;
             }

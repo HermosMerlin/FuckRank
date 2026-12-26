@@ -1,5 +1,6 @@
 //! 剪贴板读取/写入 —— 对应 main.py 的 `safe_paste`，另加程序标记写入。
 
+use clipboard_win::formats::{Format, Html, Unicode};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,12 +21,41 @@ pub fn is_marker(text: &str) -> bool {
     text.trim_start().starts_with(MARKER_PREFIX)
 }
 
-/// 单次读取剪贴板文本，失败时返回带原因的字符串（用于日志）。
-pub fn try_paste_result() -> Result<String, String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
-    clipboard
-        .get_text()
-        .map_err(|e| format!("读取剪贴板文本失败: {e}"))
+#[derive(Debug)]
+pub enum PasteError {
+    Read(String),
+    Selection(&'static str),
+}
+
+impl std::fmt::Display for PasteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(msg) => f.write_str(msg),
+            Self::Selection(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// 单次读取剪贴板。暂时无法打开时可以重试，选区不完整则需要重新复制。
+pub fn try_paste_result() -> Result<String, PasteError> {
+    // 一次打开同时取出纯文本和 HTML，避免用户在两次读取之间复制了另一道题。
+    let clipboard = clipboard_win::Clipboard::new_attempts(5)
+        .map_err(|e| PasteError::Read(format!("打开剪贴板失败: {e}")))?;
+    let text: String = clipboard_win::get(Unicode)
+        .map_err(|e| PasteError::Read(format!("读取剪贴板文本失败: {e}")))?;
+    if text.is_empty() || is_marker(&text) {
+        return Ok(text);
+    }
+    let format = Html::new().ok_or_else(|| PasteError::Read("注册剪贴板 HTML 格式失败".into()))?;
+    if !format.is_format_avail() {
+        return Ok(text);
+    }
+    let html: String = clipboard_win::get(format)
+        .map_err(|e| PasteError::Read(format!("读取剪贴板 HTML 失败: {e}")))?;
+    drop(clipboard);
+    Ok(crate::pta::restore_blanks(&text, &html)
+        .map_err(PasteError::Selection)?
+        .unwrap_or(text))
 }
 
 /// 单次读取剪贴板文本；失败返回 `None`。
@@ -35,21 +65,27 @@ pub fn try_paste() -> Option<String> {
 
 /// 读取剪贴板文本，带指数退避重试。失败返回空串。
 pub fn safe_paste(retries: usize, base_delay_secs: f64) -> String {
-    let mut last_err: Option<String> = None;
+    paste_with_retry(retries, base_delay_secs).unwrap_or_else(|e| {
+        log::error!("读取剪贴板失败: {e}");
+        String::new()
+    })
+}
+
+pub(crate) fn paste_with_retry(retries: usize, base_delay_secs: f64) -> Result<String, PasteError> {
+    let mut last_err = PasteError::Read("剪贴板不可用".into());
     for i in 0..retries {
-        match try_paste() {
-            Some(text) => return text,
-            None => {
-                last_err = Some("剪贴板不可用".to_string());
+        match try_paste_result() {
+            Err(err @ PasteError::Read(_)) => {
+                last_err = err;
                 if i + 1 < retries {
                     let secs = base_delay_secs * 2f64.powi(i as i32);
                     std::thread::sleep(Duration::from_secs_f64(secs));
                 }
             }
+            result => return result,
         }
     }
-    log::error!("读取剪贴板失败: {:?}", last_err);
-    String::new()
+    Err(last_err)
 }
 
 /// 写入剪贴板标记，并把 `last_seen` 同步成标记内容。
@@ -62,13 +98,8 @@ pub fn write_marker(last_seen: &Mutex<String>) -> Result<String, String> {
     let mut last_err = String::from("写入剪贴板失败");
 
     for attempt in 0..ATTEMPTS {
-        let result = arboard::Clipboard::new()
-            .map_err(|e| format!("打开剪贴板失败: {e}"))
-            .and_then(|mut clipboard| {
-                clipboard
-                    .set_text(text.clone())
-                    .map_err(|e| format!("写入剪贴板文本失败: {e}"))
-            });
+        let result = clipboard_win::set_clipboard(Unicode, &text)
+            .map_err(|e| format!("写入剪贴板标记失败: {e}"));
         match result {
             Ok(()) => {
                 *last_seen.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();

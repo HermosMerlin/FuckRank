@@ -31,6 +31,8 @@ pub mod clipboard_watch;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
+mod pta;
+#[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
 pub mod typer;

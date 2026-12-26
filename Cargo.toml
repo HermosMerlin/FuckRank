@@ -24,9 +24,10 @@ unicode-normalization = "0.1"
 rand = "0.8"
 crossbeam-channel = "0.5"
 ureq = { version = "2", features = ["json"] }
-arboard = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5"
+html5gum = "0.9"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
