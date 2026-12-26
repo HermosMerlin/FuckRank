@@ -170,80 +170,29 @@ impl Shared {
     }
 
     pub fn do_request(self: &Arc<Self>, text: Option<String>) {
-        let epoch = {
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.sm.transition(State::Requesting) {
-                return;
-            }
-            // 清空旧答案，避免请求期间残留上一题的选择/判断行
-            self.clear_answers();
-            let _ = self.tray.send(TrayCmd::SetAnswer(None));
-            let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
-            self.current_epoch()
-        };
-
-        let this = Arc::clone(self);
-        std::thread::spawn(move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                this.request_and_apply(epoch, text);
-            }))
-            .is_err()
-            {
-                this.fail_request(epoch, "内部错误：请求线程异常退出");
-            }
-        });
+        self.start_request(move |this, epoch| this.request_and_apply(epoch, text));
     }
 
-    /// 新增：剪贴板监听触发的自动检查。
-    ///
-    /// 先进入 REQUESTING（托盘立刻变黄），再在独立线程里判定题型；
-    /// 判定通过后复用 `request_and_apply` 生成答案，否则回到 READY。
+    /// 剪贴板监听先判定题型，确认后再请求答案。
     pub fn auto_check(self: &Arc<Self>, text: String) {
-        let cur_state = self.sm.state();
-        if cur_state != State::Ready {
+        self.start_request(move |this, epoch| {
             log::info!(
-                "自动检查：当前状态 {}，跳过（{} 字符）",
-                cur_state.name(),
+                "自动检查剪贴板（{} 字符），正在判定题型",
                 text.chars().count()
             );
-            return;
-        }
-        let epoch = {
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.sm.transition_from(State::Ready, State::Requesting) {
-                return;
-            }
-            self.clear_answers();
-            let _ = self.tray.send(TrayCmd::SetAnswer(None));
-            let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
-            self.current_epoch()
-        };
-        log::info!(
-            "自动检查剪贴板（{} 字符），正在判定题型",
-            text.chars().count()
-        );
-
-        let this = Arc::clone(self);
-        std::thread::spawn(move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                this.run_auto_check(epoch, text);
-            }))
-            .is_err()
-            {
-                this.fail_request(epoch, "内部错误：请求线程异常退出");
-            }
+            this.run_auto_check(epoch, text);
         });
     }
 
-    /// 新增：Ctrl+Shift+V 触发的截屏 OCR 识题流程。
-    ///
-    /// 全程不读也不写剪贴板：截图 → DeepSeek OCR → 提取题目 → `request_and_apply`。
+    /// 从主屏提取题目，不通过剪贴板传递截图或识别结果。
     pub fn ocr_request(self: &Arc<Self>) {
-        let cur_state = self.sm.state();
-        if cur_state != State::Ready {
-            log::info!("截屏 OCR：当前状态 {}，忽略", cur_state.name());
-            return;
+        if self.config.ocr_enabled {
+            self.start_request(Self::run_ocr);
         }
+    }
+
+    /// 在 Worker 消费任务时再次检查就绪状态，统一清理旧答案并启动可重置的请求。
+    fn start_request(self: &Arc<Self>, run: impl FnOnce(&Arc<Self>, u64) + Send + 'static) {
         let epoch = {
             let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
             if !self.sm.transition_from(State::Ready, State::Requesting) {
@@ -254,14 +203,13 @@ impl Shared {
             let _ = self.tray.send(TrayCmd::SetState(State::Requesting));
             self.current_epoch()
         };
-        log::info!("已触发截屏 OCR 识题");
 
         let this = Arc::clone(self);
         std::thread::spawn(move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                this.run_ocr(epoch);
-            }))
-            .is_err()
+            if !this.epoch_unchanged(epoch) {
+                return;
+            }
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&this, epoch))).is_err()
             {
                 this.fail_request(epoch, "内部错误：请求线程异常退出");
             }
@@ -269,6 +217,7 @@ impl Shared {
     }
 
     fn run_ocr(self: &Arc<Self>, epoch: u64) {
+        log::info!("已触发截屏 OCR 识题");
         let png = match (self.capture)() {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -281,7 +230,9 @@ impl Shared {
             return;
         }
 
-        let ocr_text = match self.client.ocr_image(&png) {
+        let result = self.client.ocr_image(&png);
+        drop(png);
+        let ocr_text = match result {
             Ok(text) => text,
             Err(e) => {
                 self.fail_request(epoch, &e);
@@ -289,7 +240,7 @@ impl Shared {
             }
         };
         if ocr_text.trim().is_empty() {
-            self.reject_fill(epoch, "OCR 未识别到文字");
+            self.reject_request(epoch, "OCR 未识别到文字");
             return;
         }
         if !self.epoch_unchanged(epoch) {
@@ -314,7 +265,7 @@ impl Shared {
                 self.request_and_apply(epoch, Some(question));
             }
             Ok(None) => {
-                self.reject_fill(epoch, "屏幕上未识别到题目");
+                self.reject_request(epoch, "屏幕上未识别到题目");
             }
             Err(e) => {
                 self.fail_request(epoch, &e);
@@ -338,7 +289,7 @@ impl Shared {
             }
             Ok(class) => {
                 if FillQuestion::detect(&text).is_some() {
-                    self.reject_fill(epoch, "未找到空位，请复制带有占位符的完整题目");
+                    self.reject_request(epoch, "未找到空位，请复制带有占位符的完整题目");
                     return;
                 }
                 self.with_epoch(epoch, || {
@@ -359,7 +310,7 @@ impl Shared {
         }
     }
 
-    fn reject_fill(&self, epoch: u64, reason: &str) {
+    fn reject_request(&self, epoch: u64, reason: &str) {
         self.with_epoch(epoch, || {
             log::warn!("{reason}");
             if self.sm.transition_from(State::Requesting, State::Ready) {
@@ -376,7 +327,7 @@ impl Shared {
                 let t = match paste_with_retry(5, 0.05) {
                     Ok(t) => t,
                     Err(PasteError::Selection(msg)) => {
-                        self.reject_fill(epoch, msg);
+                        self.reject_request(epoch, msg);
                         return;
                     }
                     Err(PasteError::Read(msg)) => {
@@ -436,7 +387,7 @@ impl Shared {
                     } else {
                         format!("未取得 {count} 空的有效答案，请连同题干复制或按热键重试")
                     };
-                    self.reject_fill(epoch, &reason);
+                    self.reject_request(epoch, &reason);
                     return;
                 }
                 self.with_epoch(epoch, || {
