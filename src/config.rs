@@ -36,11 +36,22 @@ pub struct Config {
     pub clipboard_watch_interval_ms: u64,
     /// 健康检查模式："models"（请求 /models）或 "passive"（跳过探活）。
     pub health_check_mode: String,
+    /// 新增：是否启用 Ctrl+Shift+V 截屏 OCR 模式。
+    pub ocr_enabled: bool,
+    /// 新增：DeepSeek 官方 OCR API 基础地址。
+    pub ocr_base_url: String,
+    /// 新增：OCR 专用 API Key；留空时复用 `api_key`。
+    pub ocr_api_key: String,
 }
 
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let masked_ocr_key = if self.ocr_api_key.is_empty() {
             ""
         } else {
             "[REDACTED]"
@@ -66,6 +77,9 @@ impl std::fmt::Debug for Config {
                 &self.clipboard_watch_interval_ms,
             )
             .field("health_check_mode", &self.health_check_mode)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("ocr_base_url", &self.ocr_base_url)
+            .field("ocr_api_key", &masked_ocr_key)
             .finish()
     }
 }
@@ -90,6 +104,9 @@ impl Default for Config {
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
             health_check_mode: "models".to_string(),
+            ocr_enabled: true,
+            ocr_base_url: "https://api.deepseek.com".to_string(),
+            ocr_api_key: String::new(),
         }
     }
 }
@@ -115,6 +132,9 @@ impl Config {
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
             "health_check_mode": "models",
+            "ocr_enabled": true,
+            "ocr_base_url": "https://api.deepseek.com",
+            "ocr_api_key": "",
         })
     }
 
@@ -175,6 +195,9 @@ impl Config {
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
                 "health_check_mode",
+                "ocr_enabled",
+                "ocr_base_url",
+                "ocr_api_key",
             ] {
                 if !map.contains_key(key) {
                     if let Some(value) = template.get(key) {
@@ -269,12 +292,28 @@ impl Config {
                 &["models", "passive"],
                 &d.health_check_mode,
             ),
+            ocr_enabled: get_bool(v, "ocr_enabled", d.ocr_enabled),
+            ocr_base_url: get_str(v, "ocr_base_url", &d.ocr_base_url)
+                .trim()
+                .to_string(),
+            ocr_api_key: get_str(v, "ocr_api_key", &d.ocr_api_key)
+                .trim()
+                .to_string(),
         }
     }
 
     /// 统一去掉末尾 `/`，与 Python `config.base_url.rstrip("/")` 一致。
     pub fn api_base(&self) -> String {
         self.base_url.trim_end_matches('/').to_string()
+    }
+
+    /// 返回 OCR 使用的 API Key；未单独配置 `ocr_api_key` 时回退到 `api_key`。
+    pub fn ocr_key(&self) -> &str {
+        if !self.ocr_api_key.is_empty() {
+            &self.ocr_api_key
+        } else {
+            &self.api_key
+        }
     }
 }
 
@@ -347,6 +386,9 @@ mod tests {
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
         assert_eq!(cfg.health_check_mode, "models");
+        assert!(cfg.ocr_enabled);
+        assert_eq!(cfg.ocr_base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.ocr_api_key, "");
     }
 
     #[test]
@@ -366,7 +408,10 @@ mod tests {
                 "typing_jitter_range_ms": 10,
                 "clipboard_watch_enabled": true,
                 "clipboard_watch_interval_ms": 800,
-                "health_check_mode": "passive"
+                "health_check_mode": "passive",
+                "ocr_enabled": false,
+                "ocr_base_url": "https://ocr.example.com",
+                "ocr_api_key": "sk-ocr"
             }"#,
         );
         let cfg = Config::load(&path);
@@ -379,6 +424,10 @@ mod tests {
         assert!(cfg.clipboard_watch_enabled);
         assert_eq!(cfg.clipboard_watch_interval_ms, 800);
         assert_eq!(cfg.health_check_mode, "passive");
+        assert!(!cfg.ocr_enabled);
+        assert_eq!(cfg.ocr_base_url, "https://ocr.example.com");
+        assert_eq!(cfg.ocr_api_key, "sk-ocr");
+        assert_eq!(cfg.ocr_key(), "sk-ocr");
     }
 
     #[test]
@@ -419,6 +468,9 @@ mod tests {
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
             "health_check_mode",
+            "ocr_enabled",
+            "ocr_base_url",
+            "ocr_api_key",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -478,6 +530,13 @@ mod tests {
         assert_eq!(cfg.clipboard_watch_interval_ms, 1500);
         assert_eq!(data["health_check_mode"], "models");
         assert_eq!(cfg.health_check_mode, "models");
+        assert_eq!(data["ocr_enabled"], true);
+        assert_eq!(data["ocr_base_url"], "https://api.deepseek.com");
+        assert_eq!(data["ocr_api_key"], "");
+        assert!(cfg.ocr_enabled);
+        assert_eq!(cfg.ocr_base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.ocr_api_key, "");
+        assert_eq!(cfg.ocr_key(), "sk-keep");
 
         // 再次读取不应改动文件（幂等），且不应残留临时文件
         let before = fs::read_to_string(&path).unwrap();
@@ -533,14 +592,33 @@ mod tests {
     fn debug_redacts_non_empty_api_key() {
         let cfg = Config {
             api_key: "sk-super-secret-value".to_string(),
+            ocr_api_key: "sk-ocr-super-secret".to_string(),
             ..Config::default()
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("sk-super-secret-value"));
-        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("sk-ocr-super-secret"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 2);
 
         let empty_cfg = Config::default();
         assert!(!format!("{empty_cfg:?}").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn ocr_key_falls_back_to_api_key() {
+        let fallback = Config {
+            api_key: "sk-main".to_string(),
+            ocr_api_key: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(fallback.ocr_key(), "sk-main");
+
+        let dedicated = Config {
+            api_key: "sk-main".to_string(),
+            ocr_api_key: "sk-ocr".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(dedicated.ocr_key(), "sk-ocr");
     }
 
     #[test]
