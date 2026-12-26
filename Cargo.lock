@@ -384,6 +384,7 @@ dependencies = [
  "env_logger",
  "html5gum",
  "log",
+ "png",
  "rand",
  "regex",
  "serde",
