@@ -83,7 +83,7 @@ pub enum ManualHookAction {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FKey {
+enum KeyPress {
     Up,
     Held,
     Captured,
@@ -91,12 +91,50 @@ enum FKey {
 
 // 低级钩子只在安装它的主线程回调。跨状态跟踪 F，防止按住时误填或连发。
 thread_local! {
-    static F_KEY: Cell<FKey> = const { Cell::new(FKey::Up) };
+    static F_KEY: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
+    static OCR_V_KEY: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
+}
+
+/// 仅在一次新的 V 按下时决定是否截获，直到松键保持该决定。
+fn ocr_key_action(
+    key: &Cell<KeyPress>,
+    is_keydown: bool,
+    chord: bool,
+    ready: bool,
+) -> OcrKeyAction {
+    let previous = key.get();
+    if !is_keydown {
+        key.set(KeyPress::Up);
+        return if previous == KeyPress::Captured {
+            OcrKeyAction::Suppress
+        } else {
+            OcrKeyAction::Pass
+        };
+    }
+    match previous {
+        KeyPress::Captured => OcrKeyAction::Suppress,
+        KeyPress::Held => OcrKeyAction::Pass,
+        KeyPress::Up if chord && ready => {
+            key.set(KeyPress::Captured);
+            OcrKeyAction::Trigger
+        }
+        KeyPress::Up => {
+            key.set(KeyPress::Held);
+            OcrKeyAction::Pass
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OcrKeyAction {
+    Pass,
+    Suppress,
+    Trigger,
 }
 
 /// 返回 None 时交给原有代码题按键逻辑处理。
 fn fill_key_action(
-    key: &Cell<FKey>,
+    key: &Cell<KeyPress>,
     vk: u32,
     is_keydown: bool,
     self_injected: bool,
@@ -110,16 +148,16 @@ fn fill_key_action(
     if vk == VK_F.0 as u32 {
         let previous = key.get();
         if !is_keydown {
-            key.set(FKey::Up);
-        } else if previous == FKey::Up {
+            key.set(KeyPress::Up);
+        } else if previous == KeyPress::Up {
             if filling && !modified {
-                key.set(FKey::Captured);
+                key.set(KeyPress::Captured);
                 return Some(SuppressNextBlank);
             }
-            key.set(FKey::Held);
+            key.set(KeyPress::Held);
         }
         // 最后一空可能在松键前已转回 READY，仍需吞掉本次长按的后续事件。
-        if previous == FKey::Captured {
+        if previous == KeyPress::Captured {
             return Some(Suppress);
         }
     }
@@ -216,14 +254,24 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
     }
 
-    if ctx.ocr_enabled && !self_injected && is_keydown && kb.vkCode == VK_V.0 as u32 {
-        let ctrl = is_key_down(VK_CONTROL);
-        let shift = is_key_down(VK_SHIFT);
-        let alt = is_key_down(VK_MENU);
-        let win = is_key_down(VK_LWIN) || is_key_down(VK_RWIN);
-        if is_ocr_hotkey(kb.vkCode, ctrl, shift, alt, win) {
-            ctx.trigger_ocr();
-            return Some(LRESULT(1));
+    if ctx.ocr_enabled && !self_injected && kb.vkCode == VK_V.0 as u32 {
+        let chord = is_keydown
+            && is_ocr_hotkey(
+                kb.vkCode,
+                is_key_down(VK_CONTROL),
+                is_key_down(VK_SHIFT),
+                is_key_down(VK_MENU),
+                is_key_down(VK_LWIN) || is_key_down(VK_RWIN),
+            );
+        let action = OCR_V_KEY
+            .with(|key| ocr_key_action(key, is_keydown, chord, ctx.sm.state() == State::Ready));
+        match action {
+            OcrKeyAction::Trigger => {
+                ctx.trigger_ocr();
+                return Some(LRESULT(1));
+            }
+            OcrKeyAction::Suppress => return Some(LRESULT(1)),
+            OcrKeyAction::Pass => {}
         }
     }
 
@@ -378,6 +426,30 @@ mod tests {
     }
 
     #[test]
+    fn ocr_does_not_capture_a_held_key_when_state_becomes_ready() {
+        use OcrKeyAction::*;
+        let key = Cell::new(KeyPress::Up);
+        assert_eq!(ocr_key_action(&key, true, true, false), Pass);
+        assert_eq!(ocr_key_action(&key, true, true, true), Pass);
+        assert_eq!(ocr_key_action(&key, false, false, true), Pass);
+        assert_eq!(ocr_key_action(&key, true, true, true), Trigger);
+    }
+
+    #[test]
+    fn ocr_captures_until_release_even_after_state_or_modifiers_change() {
+        use OcrKeyAction::*;
+        let key = Cell::new(KeyPress::Up);
+        assert_eq!(ocr_key_action(&key, true, true, true), Trigger);
+        assert_eq!(ocr_key_action(&key, true, true, false), Suppress);
+        assert_eq!(ocr_key_action(&key, true, false, true), Suppress);
+        assert_eq!(ocr_key_action(&key, false, false, false), Suppress);
+        assert_eq!(ocr_key_action(&key, true, false, true), Pass);
+        assert_eq!(ocr_key_action(&key, true, true, true), Pass);
+        assert_eq!(ocr_key_action(&key, false, false, true), Pass);
+        assert_eq!(ocr_key_action(&key, true, true, true), Trigger);
+    }
+
+    #[test]
     fn injected_hotkey_never_triggers() {
         assert!(!is_physical_hotkey(VK_G.0 as u32, true, true, true, true));
         assert!(!is_physical_hotkey(VK_G.0 as u32, false, false, true, true));
@@ -387,7 +459,7 @@ mod tests {
     #[test]
     fn fill_consumes_one_f_press_even_when_last_blank_finishes_before_keyup() {
         use ManualHookAction::*;
-        let key = Cell::new(FKey::Up);
+        let key = Cell::new(KeyPress::Up);
         let f = |down, filling| fill_key_action(&key, VK_F.0 as u32, down, false, filling, false);
         assert_eq!(f(true, true), Some(SuppressNextBlank));
         assert_eq!(f(true, true), Some(Suppress));
@@ -401,7 +473,7 @@ mod tests {
     #[test]
     fn fill_requires_a_fresh_unmodified_press_and_ignores_own_input() {
         use ManualHookAction::*;
-        let key = Cell::new(FKey::Up);
+        let key = Cell::new(KeyPress::Up);
         let f = |down, injected, filling, modified| {
             fill_key_action(&key, VK_F.0 as u32, down, injected, filling, modified)
         };
@@ -422,7 +494,7 @@ mod tests {
     #[test]
     fn fill_passes_other_keys_and_shortcuts_and_cancels_on_escape() {
         use ManualHookAction::*;
-        let key = Cell::new(FKey::Up);
+        let key = Cell::new(KeyPress::Up);
         let action = |vk: VIRTUAL_KEY, modified| {
             fill_key_action(&key, vk.0 as u32, true, false, true, modified)
         };
@@ -474,15 +546,7 @@ mod tests {
     #[test]
     fn injected_events_pass_through() {
         assert_eq!(
-            classify_manual_key(
-                VK_A.0 as u32,
-                true,
-                true,
-                true,
-                State::Typing,
-                false,
-                false
-            ),
+            classify_manual_key(VK_A.0 as u32, true, true, true, State::Typing, false, false),
             ManualHookAction::Pass
         );
     }
@@ -517,7 +581,12 @@ mod tests {
 
     #[test]
     fn keyup_suppresses_az_and_escape_without_advancing() {
-        for vk in [VK_A.0 as u32, VK_G.0 as u32, VK_Z.0 as u32, VK_ESCAPE.0 as u32] {
+        for vk in [
+            VK_A.0 as u32,
+            VK_G.0 as u32,
+            VK_Z.0 as u32,
+            VK_ESCAPE.0 as u32,
+        ] {
             assert_eq!(
                 classify_manual_key(vk, false, false, true, State::Typing, false, false),
                 ManualHookAction::Suppress,
@@ -536,7 +605,15 @@ mod tests {
         );
         // 带 Ctrl/Alt/Win 的组合键 keyup 也放行，保证与 keydown 配对
         assert_eq!(
-            classify_manual_key(VK_A.0 as u32, false, false, true, State::Typing, true, false),
+            classify_manual_key(
+                VK_A.0 as u32,
+                false,
+                false,
+                true,
+                State::Typing,
+                true,
+                false
+            ),
             ManualHookAction::Pass
         );
     }
