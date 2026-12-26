@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct FakeOcrHttp {
-    ocr_text: &'static str,
+    ocr_response: serde_json::Value,
     extracted_content: &'static str,
     answer_content: &'static str,
+    extraction_calls: AtomicUsize,
     answer_calls: AtomicUsize,
 }
 
@@ -29,9 +30,12 @@ impl FakeOcrHttp {
         answer_content: &'static str,
     ) -> Arc<Self> {
         Arc::new(Self {
-            ocr_text,
+            ocr_response: serde_json::json!({
+                "pages": [{"index": 0, "text": ocr_text, "finish_reason": "stop"}]
+            }),
             extracted_content,
             answer_content,
+            extraction_calls: AtomicUsize::new(0),
             answer_calls: AtomicUsize::new(0),
         })
     }
@@ -49,6 +53,7 @@ impl HttpClient for FakeOcrHttp {
     ) -> Result<HttpResponse, HttpError> {
         let request_body = body.unwrap_or("");
         let content = if request_body.contains("题目提取器") {
+            self.extraction_calls.fetch_add(1, Ordering::SeqCst);
             self.extracted_content
         } else {
             self.answer_calls.fetch_add(1, Ordering::SeqCst);
@@ -77,13 +82,9 @@ impl HttpClient for FakeOcrHttp {
             url.ends_with("/v1/tools/ocr"),
             "OCR 请求地址应以 /v1/tools/ocr 结尾，实际: {url}"
         );
-        let body = serde_json::json!({
-            "pages": [{"index": 0, "text": self.ocr_text, "finish_reason": "stop"}]
-        })
-        .to_string();
         Ok(HttpResponse {
             status: 200,
-            body,
+            body: self.ocr_response.to_string(),
             retry_after: None,
         })
     }
@@ -179,7 +180,11 @@ fn ocr_single_choice_reaches_ready_with_single_answer() {
 
 #[test]
 fn ocr_no_question_returns_to_ready_without_calling_answer() {
-    let http = FakeOcrHttp::new("桌面图标 回收站", "[[NO]]", "SHOULD NOT BE CALLED");
+    let http = FakeOcrHttp::new(
+        "桌面图标 回收站",
+        "```text\n[[NO]]\n```",
+        "不应调用答题接口",
+    );
     let (shared, sm, tx, tray_rx, handle) =
         start_worker(http.clone(), State::Ready, || Ok(vec![1, 2, 3]));
 
@@ -199,6 +204,7 @@ fn ocr_no_question_returns_to_ready_without_calling_answer() {
     assert_eq!(sm.state(), State::Ready);
     assert!(shared.answer().is_none());
     assert!(shared.cached_answer().is_empty());
+    assert_eq!(http.extraction_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         http.answer_calls.load(Ordering::SeqCst),
         0,
@@ -207,6 +213,41 @@ fn ocr_no_question_returns_to_ready_without_calling_answer() {
 
     tx.send(WorkerTask::Quit).unwrap();
     handle.join().unwrap();
+}
+
+#[test]
+fn ocr_service_error_or_truncation_stops_before_chat_and_reports_the_reason() {
+    for (response, reason) in [
+        (
+            serde_json::json!({"error":{"message":"OCR did not finish in time"}}),
+            "did not finish in time",
+        ),
+        (
+            serde_json::json!({"pages":[{"text":"残缺的题目","finish_reason":"length"}]}),
+            "截断",
+        ),
+    ] {
+        let mut http = FakeOcrHttp::new("", "编程题", "不应输出");
+        Arc::get_mut(&mut http).unwrap().ocr_response = response;
+        let (shared, sm, tx, tray, handle) =
+            start_worker(http.clone(), State::Ready, || Ok(vec![1]));
+        tx.send(WorkerTask::OcrCapture).unwrap();
+        let mut error = None;
+        loop {
+            match tray.recv_timeout(Duration::from_secs(3)).unwrap() {
+                TrayCmd::SetError(message) => error = message,
+                TrayCmd::SetState(State::Error) => break,
+                _ => {}
+            }
+        }
+        assert!(error.unwrap().contains(reason));
+        assert_eq!(sm.state(), State::Error);
+        assert!(shared.answer().is_none());
+        assert_eq!(http.extraction_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(http.answer_calls.load(Ordering::SeqCst), 0);
+        tx.send(WorkerTask::Quit).unwrap();
+        handle.join().unwrap();
+    }
 }
 
 #[test]

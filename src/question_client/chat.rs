@@ -88,24 +88,7 @@ impl QuestionClient {
                 0.2,
             ),
         };
-        let url = format!("{}/chat/completions", self.base_url);
-
-        let resp = self.send_chat_request(&url, payload)?;
-        if resp.status != 200 {
-            return Err(format_api_error("API 请求失败", resp.status, &resp.body));
-        }
-
-        let data: Value = serde_json::from_str(&resp.body)
-            .map_err(|e| format!("AI 返回内容不是合法 JSON: {e}"))?;
-        let choices = data
-            .get("choices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if choices.is_empty() {
-            return Err("AI 返回空 choices".to_string());
-        }
-        let content = message_text(&choices[0]);
+        let content = self.chat_content(payload, "答题")?;
 
         if self.config.output_mode == "raw" {
             Ok(extract_raw_answer(&content))
@@ -125,54 +108,14 @@ impl QuestionClient {
             });
         }
         let payload = build_chat_payload(&self.config, text, CLASSIFIER_PROMPT, 0.0);
-        let url = format!("{}/chat/completions", self.base_url);
-
-        let resp = self.send_chat_request(&url, payload)?;
-        if resp.status != 200 {
-            return Err(format_api_error(
-                "题目分类请求失败",
-                resp.status,
-                &resp.body,
-            ));
-        }
-        let data: Value = serde_json::from_str(&resp.body)
-            .map_err(|e| format!("题目分类返回内容不是合法 JSON: {e}"))?;
-        let choices = data
-            .get("choices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if choices.is_empty() {
-            return Err("题目分类返回空 choices".to_string());
-        }
-        let content = message_text(&choices[0]);
+        let content = self.chat_content(payload, "题目分类")?;
         Ok(parse_classification(&content))
     }
 
     /// 从整屏 OCR 文字中筛选出当前正在作答的题目正文。
     pub fn extract_question(&self, ocr_text: &str) -> Result<Option<String>, String> {
         let payload = build_chat_payload(&self.config, ocr_text, EXTRACT_PROMPT, 0.0);
-        let url = format!("{}/chat/completions", self.base_url);
-
-        let resp = self.send_chat_request(&url, payload)?;
-        if resp.status != 200 {
-            return Err(format_api_error(
-                "题目提取请求失败",
-                resp.status,
-                &resp.body,
-            ));
-        }
-        let data: Value = serde_json::from_str(&resp.body)
-            .map_err(|e| format!("题目提取返回内容不是合法 JSON: {e}"))?;
-        let choices = data
-            .get("choices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if choices.is_empty() {
-            return Err("题目提取返回空 choices".to_string());
-        }
-        let content = message_text(&choices[0]);
+        let content = self.chat_content(payload, "题目提取")?;
         Ok(parse_extracted_question(&content))
     }
 
@@ -222,6 +165,28 @@ impl QuestionClient {
             Err(HttpError::Timeout) => (false, "API 连接超时".to_string()),
             Err(e) => (false, format!("API 检查失败: {e}")),
         }
+    }
+
+    /// 三类请求都不能把被截断的回复交给后续解析或键盘输出。
+    fn chat_content(&self, payload: Value, task: &str) -> Result<String, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let resp = self.send_chat_request(&url, payload)?;
+        if resp.status != 200 {
+            return Err(format_api_error(
+                &format!("{task}请求失败"),
+                resp.status,
+                &resp.body,
+            ));
+        }
+        let data: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| format!("{task}返回内容不是合法 JSON: {e}"))?;
+        let choice = data["choices"]
+            .get(0)
+            .ok_or_else(|| format!("{task}返回空 choices"))?;
+        if choice["finish_reason"] == "length" {
+            return Err(format!("{task}结果被截断，请缩短题目后重试"));
+        }
+        Ok(message_text(choice))
     }
 
     fn send_chat_request(&self, url: &str, mut payload: Value) -> Result<HttpResponse, String> {
@@ -300,9 +265,7 @@ fn backoff_delay_ms(base_delay_ms: u64, attempt: u32, retry_after: Option<u64>) 
 pub fn parse_extracted_question(raw: &str) -> Option<String> {
     let stripped = strip_think(raw);
     let trimmed = stripped.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = unwrap_single_fence(trimmed).unwrap_or(trimmed).trim();
 
     let first = trimmed
         .lines()
@@ -315,10 +278,6 @@ pub fn parse_extracted_question(raw: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(inner) = unwrap_single_fence(trimmed) {
-        let inner = inner.trim();
-        return (!inner.is_empty()).then(|| inner.to_string());
-    }
     Some(trimmed.to_string())
 }
 
@@ -1197,6 +1156,8 @@ mod tests {
     #[test]
     fn parse_extracted_question_variants() {
         assert_eq!(parse_extracted_question("[[NO]]"), None);
+        assert_eq!(parse_extracted_question("```text\n[[NO]]\n```"), None);
+        assert_eq!(parse_extracted_question("```\r\n**[[no]]**\r\n```"), None);
         assert_eq!(parse_extracted_question("**[[no]]**"), None);
         assert_eq!(parse_extracted_question("`[[NO]]`\n无题目"), None);
         assert_eq!(parse_extracted_question("   \n  "), None);
@@ -1216,6 +1177,18 @@ mod tests {
             parse_extracted_question("写一个函数\n```\nint f();\n```\n要求 O(n)"),
             Some("写一个函数\n```\nint f();\n```\n要求 O(n)".to_string())
         );
+    }
+
+    #[test]
+    fn truncated_chat_content_cannot_be_used_for_extraction_or_output() {
+        let body = r#"{"choices":[{"message":{"content":"int main("},"finish_reason":"length"}]}"#;
+        let http = FakeHttp::new(vec![ok_json(body), ok_json(body)]);
+        let client = QuestionClient::with_http(config(), http, 0);
+        assert!(client
+            .extract_question("题目")
+            .unwrap_err()
+            .contains("截断"));
+        assert!(client.ask("编程题").unwrap_err().contains("截断"));
     }
 
     #[test]

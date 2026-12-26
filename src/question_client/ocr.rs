@@ -1,10 +1,10 @@
 //! DeepSeek OCR 图片上传、识别结果校验与版面标记清理。
 
 use super::QuestionClient;
-use crate::http::format_api_error;
+use crate::http::{format_api_error, truncate_chars};
 use regex::Regex;
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 impl QuestionClient {
     /// 调用 DeepSeek 官方 OCR API（`/v1/tools/ocr`）识别图片中的文字。
@@ -45,21 +45,45 @@ impl QuestionClient {
 
         let data: Value = serde_json::from_str(&resp.body)
             .map_err(|e| format!("OCR 返回内容不是合法 JSON: {e}"))?;
+        // 识别阶段已经发出 HTTP 200，超时等错误只能通过响应体判断。
+        if let Some(error) = data.get("error").filter(|v| !v.is_null()) {
+            let message = error["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("服务未返回错误详情");
+            return Err(format!("OCR 识别失败: {}", truncate_chars(message, 200)));
+        }
         let pages = data
             .get("pages")
             .and_then(Value::as_array)
             .ok_or_else(|| "OCR 返回缺少 pages 字段".to_string())?;
+        if pages.is_empty()
+            || data["page_count"]
+                .as_u64()
+                .is_some_and(|n| n != pages.len() as u64)
+        {
+            return Err("OCR 返回页数异常，请重新截屏".into());
+        }
 
         let mut parts = Vec::with_capacity(pages.len());
         for (idx, page) in pages.iter().enumerate() {
-            if page.get("finish_reason").and_then(Value::as_str) == Some("length") {
-                log::warn!("OCR 第 {} 页因长度上限被截断", idx + 1);
+            let number = idx + 1;
+            match page["finish_reason"].as_str() {
+                Some("stop") => {}
+                Some("length") => {
+                    return Err(format!(
+                        "OCR 第 {number} 页被截断，请减少屏幕上的无关内容后重试"
+                    ))
+                }
+                _ => return Err(format!("OCR 第 {number} 页缺少有效的完成状态")),
             }
-            if let Some(text) = page.get("text").and_then(Value::as_str) {
-                parts.push(text);
-            }
+            let text = page["text"]
+                .as_str()
+                .ok_or_else(|| format!("OCR 第 {number} 页缺少文字字段"))?;
+            parts.push(clean_ocr_text(text));
         }
-        let cleaned = clean_ocr_text(&parts.join("\n"));
+        let cleaned = parts.join("\n");
         log::info!(
             "OCR 识别完成: {} 页，{} 字符",
             pages.len(),
@@ -104,27 +128,17 @@ fn build_multipart(
     body
 }
 
-fn ocr_det_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]det[|｜]>.*?<[|｜]/det[|｜]>").unwrap())
-}
-
-fn ocr_ref_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]ref[|｜]>.*?<[|｜]/ref[|｜]>").unwrap())
-}
-
-fn ocr_special_tag_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<[|｜][^>]*?[|｜]>").unwrap())
-}
-
-/// 清理 OCR 返回文本中的坐标/引用块与特殊标记。
+/// 保留 ref 内的识别文字，仅删除坐标和特殊标记。
 pub fn clean_ocr_text(raw: &str) -> String {
-    let without_det = ocr_det_block_re().replace_all(raw, "");
-    let without_ref = ocr_ref_block_re().replace_all(&without_det, "");
-    let without_tags = ocr_special_tag_re().replace_all(&without_ref, "");
-    without_tags.trim().to_string()
+    // 旧版 det 前的 title/text 是版面类型。新版 box 前的 ref 则是正文。
+    static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?s)(?:<[|｜]ref[|｜]>(?:title|text)<[|｜]/ref[|｜]>)?<[|｜]det[|｜]>.*?<[|｜]/det[|｜]>",
+            r"|<[|｜]box[|｜]>.*?<[|｜]/box[|｜]>",
+            r"|<[|｜][^>]*?[|｜]>",
+        )).unwrap()
+    });
+    MARKUP.replace_all(raw, "").trim().to_string()
 }
 
 #[cfg(test)]
@@ -180,12 +194,50 @@ mod tests {
     }
 
     #[test]
+    fn preserves_recognized_text_and_only_removes_tagged_coordinates() {
+        let raw = "<｜ref｜>标题<｜/ref｜><｜box｜>[[52, 40, 948, 96]]<｜/box｜>\n<|ref|>A. [[1,2]]<|/ref|><|box|>[[1,2,3,4]]<|/box|>";
+        assert_eq!(clean_ocr_text(raw), "标题\nA. [[1,2]]");
+        assert_eq!(
+            clean_ocr_text("<|ref|>题干<|/ref|><|det|>[[1,2]]<|/det|>"),
+            "题干"
+        );
+        assert_eq!(
+            clean_ocr_text("<|ref|>text<|/ref|><|box|>[[1,2]]<|/box|>"),
+            "text"
+        );
+    }
+
+    #[test]
+    fn ocr_rejects_service_errors_and_partial_pages_even_with_http_200() {
+        for (body, reason) in [
+            (
+                json!({"error":{"message":"OCR did not finish in time"}}),
+                "did not finish in time",
+            ),
+            (
+                json!({"pages":[{"text":"第一行","finish_reason":"stop"},{"text":"残缺","finish_reason":"length"}]}),
+                "第 2 页被截断",
+            ),
+            (json!({"pages":[{"finish_reason":"stop"}]}), "缺少文字"),
+            (
+                json!({"page_count":2,"pages":[{"text":"第一页","finish_reason":"stop"}]}),
+                "页数异常",
+            ),
+        ] {
+            let http = FakeHttp::new(vec![ok_json(&body.to_string())]);
+            let client = QuestionClient::with_http(config(), http, 0);
+            let err = client.ocr_image(b"png").unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
     fn ocr_image_joins_pages_and_checks_key_and_status() {
         let body = "\n\n".to_string()
             + &json!({
                 "pages": [
                     {"index": 0, "text": "<|det|>[[0]]<|/det|>第一页", "finish_reason": "stop"},
-                    {"index": 1, "text": "第二页", "finish_reason": "length"}
+                    {"index": 1, "text": "第二页", "finish_reason": "stop"}
                 ]
             })
             .to_string();
