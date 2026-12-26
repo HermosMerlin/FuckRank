@@ -50,7 +50,8 @@ jobs:
             throw "发布文件必须是 Windows x64 无控制台程序"
           }
           $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  fuckRank.exe" | Set-Content -Encoding ascii -Path fuckRank.exe.sha256
+          # 显式写入 LF，避免跨平台校验时把回车当成文件名的一部分。
+          "$hash  fuckRank.exe`n" | Set-Content -NoNewline -Encoding ascii -Path fuckRank.exe.sha256
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
