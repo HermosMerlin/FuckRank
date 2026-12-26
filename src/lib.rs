@@ -13,6 +13,7 @@
 //!   - [`hotkey`]  ← main.py `HotkeyManager`
 //!   - [`app`]     ← main.py `App`
 //!   - [`clipboard_watch`] ← 新增：剪贴板定时监听
+//!   - [`screenshot`]      ← 新增：主屏截图与内存 PNG 编码
 
 pub mod answer;
 pub mod config;
@@ -32,6 +33,8 @@ pub mod clipboard_watch;
 pub mod hotkey;
 #[cfg(windows)]
 mod pta;
+#[cfg(windows)]
+pub mod screenshot;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
