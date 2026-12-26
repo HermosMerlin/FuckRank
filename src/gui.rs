@@ -227,14 +227,14 @@ fn connection(ui: &SettingsWindow, c: &mut Config) -> Result<(), String> {
     c.api_key = ui.get_api_key().trim().to_owned();
     c.model = ui.get_model().trim().to_owned();
     validate_url(&c.base_url, "API 地址")?;
-    if c.api_key.is_empty() || c.model.is_empty() {
-        return Err("请填写 API 密钥和模型名称".into());
-    }
     if ui.get_testing() {
         return Err("请等待模型检测完成".into());
     }
     if ui.get_probe_error() {
         return Err("请检查模型连接并重新测试".into());
+    }
+    if c.api_key.is_empty() || c.model.is_empty() {
+        return Err("请填写 API 密钥并选择模型".into());
     }
     Ok(())
 }
@@ -452,7 +452,6 @@ fn create_window(
         match result {
             Err(e) => message(&ui, true, &e),
             Ok(next) => {
-                fill(&ui, &next);
                 *previous.borrow_mut() = next;
                 message(&ui, false, "配置已保存，重启后生效");
                 if restart {
@@ -469,6 +468,9 @@ fn create_window(
     ui.on_revert(move || {
         if let Some(ui) = weak.upgrade() {
             fill(&ui, &saved.borrow());
+            if ui.get_page() == 1 && !ui.get_api_key().is_empty() {
+                ui.invoke_lookup(false);
+            }
             message(&ui, false, "已还原为上次保存的配置");
         }
     });
@@ -588,7 +590,7 @@ mod tests {
             ui.invoke_save(false);
             assert!(!ui.get_failed());
             ui.invoke_toggle_pause();
-            ui.invoke_lookup(true);
+            ui.set_page(1);
             done.send(()).unwrap();
         })
         .unwrap();
@@ -600,6 +602,9 @@ mod tests {
             let tx = tx.clone();
             weak.upgrade_in_event_loop(move |ui| {
                 if !ui.get_testing() {
+                    assert_eq!(ui.get_models().row_count(), 1);
+                    ui.invoke_save(false);
+                    assert_eq!(ui.get_models().row_count(), 1);
                     ui.window()
                         .dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     tx.send(ui.get_probe_status().contains("连接成功")).unwrap();
