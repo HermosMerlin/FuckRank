@@ -115,14 +115,14 @@ impl Panel {
         let paused = self.paused();
         if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
             let (title, detail, color) = if paused {
-                ("已暂停", "恢复后关闭面板，即可继续接题", 0xb57417)
+                ("已暂停", "恢复后关闭面板，即可继续接题", 0xf2bf6c)
             } else {
                 match state {
-                    State::Idle => ("正在连接", "正在检查配置和 API 服务", 0x7e91ac),
-                    State::Ready => ("服务已就绪", "关闭面板后即可使用快捷键", 0x13966a),
-                    State::Requesting => ("正在请求", "正在等待模型响应", 0x295cca),
-                    State::Typing => ("正在输出", "Ctrl + Alt + G 可终止输入", 0x7353bd),
-                    State::Error => ("连接异常", "请检查模型连接设置或查看运行日志", 0xc9483d),
+                    State::Idle => ("正在连接", "正在检查配置和 API 服务", 0xadc2de),
+                    State::Ready => ("服务已就绪", "关闭面板后即可使用快捷键", 0x4adea0),
+                    State::Requesting => ("正在请求", "正在等待模型响应", 0x85afff),
+                    State::Typing => ("正在输出", "Ctrl + Alt + G 可终止输入", 0xba9dff),
+                    State::Error => ("连接异常", "请检查模型连接设置或查看运行日志", 0xff837c),
                 }
             };
             ui.set_paused(paused);
@@ -378,6 +378,11 @@ fn create_window(
     worker: Sender<WorkerTask>,
     page: i32,
 ) -> Result<SettingsWindow, slint::PlatformError> {
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attrs| {
+            attrs.with_theme(Some(slint::winit_030::winit::window::Theme::Dark))
+        })
+        .select()?;
     let ui = SettingsWindow::new()?;
     ui.set_deepseek_url(DEEPSEEK_URL.into());
     let config = &shared.config;
@@ -395,9 +400,9 @@ fn create_window(
     ui.set_running_language(config.answer_language.as_str().into());
     ui.set_running_output(
         if config.typing_mode == "auto" {
-            "自动输入"
+            "全自动输入"
         } else {
-            "手动输入"
+            "按键替换输入"
         }
         .into(),
     );
@@ -546,8 +551,9 @@ mod tests {
         weak.upgrade_in_event_loop(move |ui| {
             assert_eq!(read_form(&ui, Config::default()).unwrap(), cfg);
             if let Some(out) = std::env::var_os("FUCKRANK_TEST_SNAPSHOTS") {
-                for page in 0..5 {
-                    ui.set_page(page);
+                for page in 0..6 {
+                    ui.set_automatic(page == 5);
+                    ui.set_page(if page == 5 { 2 } else { page });
                     let snap = ui.window().take_snapshot().unwrap();
                     let file =
                         std::fs::File::create(Path::new(&out).join(format!("panel-{page}.png")))
@@ -561,6 +567,12 @@ mod tests {
                         .unwrap();
                 }
             }
+            ui.invoke_revert();
+            ui.set_automatic(true);
+            assert_eq!(
+                read_form(&ui, Config::default()).unwrap().typing_mode,
+                "auto"
+            );
             ui.set_new_language("Rust".into());
             ui.invoke_edit_language(true);
             assert_eq!(ui.get_language(), "Rust");

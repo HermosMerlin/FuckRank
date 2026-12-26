@@ -1,14 +1,14 @@
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 
 component Label inherits Text {
-    color: #1d2a44;
+    color: #f1f3fa;
     font-size: 14px;
     vertical-alignment: center;
     overflow: elide;
 }
 
 component Hint inherits Label {
-    color: #65748b;
+    color: #aeb7ca;
     font-size: 12px;
 }
 
@@ -19,15 +19,15 @@ component NavItem inherits Rectangle {
     callback clicked;
     height: 40px;
     border-radius: 8px;
-    background: active ? #e0eaff : touch.has-hover ? #ecf1f9 : transparent;
+    background: active ? #2b3e61 : touch.has-hover ? #2c303d : transparent;
     accessible-role: button;
     accessible-label: title;
     accessible-action-default => { root.clicked(); }
     HorizontalLayout {
         padding-left: 14px;
         spacing: 12px;
-        Rectangle { width: 18px; Image { source: root.glyph; height: 18px; colorize: root.active ? #245bd4 : #53647e; } }
-        Label { text: root.title; color: root.active ? #194fbe : #41536e; font-weight: root.active ? 600 : 400; }
+        Rectangle { width: 18px; Image { source: root.glyph; height: 18px; colorize: root.active ? #9bbcff : #a5b2cc; } }
+        Label { text: root.title; color: root.active ? #a6c4ff : #c3c9d7; font-weight: root.active ? 600 : 400; }
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
@@ -48,12 +48,12 @@ component Row inherits Rectangle {
     }
 }
 
-component Rule inherits Rectangle { height: 1px; background: #e7ecf3; }
+component Rule inherits Rectangle { height: 1px; background: #383e4b; }
 component Box inherits Rectangle {
-    background: white;
+    background: #222630;
     border-radius: 12px;
     border-width: 1px;
-    border-color: #dde5ef;
+    border-color: #383d49;
     VerticalLayout {
         padding-left: 18px;
         padding-right: 18px;
@@ -83,12 +83,45 @@ component KeyCap inherits Rectangle {
     in property <string> keys;
     width: 124px;
     Rectangle {
-        background: #f5f7fb;
-        border-color: #dfe5ef;
+        background: #323847;
+        border-color: #474e5f;
         border-width: 1px;
         border-radius: 6px;
         height: 28px;
         Label { text: root.keys; horizontal-alignment: center; font-size: 13px; font-weight: 600; }
+    }
+}
+
+component InputMode inherits Rectangle {
+    in property <bool> selected;
+    in property <string> title;
+    in property <string> explanation;
+    callback choose;
+    width: 265px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: selected ? #79a7ff : touch.has-hover ? #64738f : #383d49;
+    background: selected ? #203250 : touch.has-hover ? #292e3a : #222630;
+    accessible-role: button;
+    accessible-label: title + " " + explanation;
+    accessible-action-default => { root.choose(); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => {root.choose();} }
+    VerticalLayout {
+        padding: 14px; spacing: 6px;
+        HorizontalLayout {
+            height: 22px; spacing: 9px;
+            Rectangle {
+                width: 17px;
+                Rectangle {
+                    height: 17px; border-radius: 9px;
+                    border-width: root.selected ? 5px : 1.5px;
+                    border-color: root.selected ? #89b6ff : #848fa7;
+                }
+            }
+            Label { text: root.title; font-weight: 600; font-size: 16px; }
+        }
+        Label { text: root.explanation; vertical-alignment: top; color: #c4cee1; wrap: word-wrap; font-size: 13px; }
+        @children
     }
 }
 
@@ -97,7 +130,7 @@ export component SettingsWindow inherits Window {
     icon: @image-url("icons/cloud.svg");
     width: 772px;
     height: 574px;
-    background: #fcfdff;
+    background: #161920;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 14px;
     in property <string> version;
@@ -163,7 +196,7 @@ export component SettingsWindow inherits Window {
     Rectangle {
         x: 0;
         width: 174px;
-        background: #f3f6fb;
+        background: #1d2029;
         VerticalLayout {
             padding: 14px;
             padding-top: 25px;
@@ -188,7 +221,7 @@ export component SettingsWindow inherits Window {
             Hint { text: "v" + root.version + "  ·  Made with Slint"; font-size: 11px; horizontal-alignment: center; }
         }
     }
-    Rectangle { x: 173px; width: 1px; background: #e4eaf3; }
+    Rectangle { x: 173px; width: 1px; background: #333845; }
     VerticalLayout {
         x: 174px; width: parent.width - 174px;
         padding-left: 28px; padding-right: 28px;
@@ -206,7 +239,7 @@ export component SettingsWindow inherits Window {
             spacing: 14px;
             Rectangle {
                 height: 106px;
-                background: @linear-gradient(110deg, #e9f2ff, #edf2ff);
+                background: @linear-gradient(110deg, #222e44, #2b334a);
                 border-radius: 13px;
                 HorizontalLayout {
                     padding: 20px; spacing: 14px;
@@ -217,7 +250,7 @@ export component SettingsWindow inherits Window {
                             Rectangle { width: 11px; Rectangle { height: 11px; border-radius: 6px; background: root.indicator; } }
                             Label { text: root.status; font-size: 19px; font-weight: 600; }
                         }
-                        Label { text: root.detail; color: #4f6583; font-size: 13px; }
+                        Label { text: root.detail; color: #bfcee8; font-size: 13px; }
                     }
                     Rectangle { width: 104px; Button { height: 34px; text: root.paused ? "恢复服务" : "暂停服务"; clicked => { root.toggle-pause(); } } }
                 }
@@ -275,7 +308,7 @@ export component SettingsWindow inherits Window {
             Label {
                 height: 40px; wrap: word-wrap;
                 text: root.probe-status == "" ? "使用 /models 自动检查连接，不发送题目或截图。" : root.probe-status;
-                color: root.probe-error ? #bc4c42 : #527695;
+                color: root.probe-error ? #ff928d : #9dc3fa;
             }
             Hint { text: "更换服务商或修改地址会清空密钥。请只使用可信接口。"; }
             Rectangle {}
@@ -298,18 +331,33 @@ export component SettingsWindow inherits Window {
                         clicked => { if root.adding {root.adding = false;} else { root.edit-language(false); } }
                     } }
                 }
-                Rule {}
-                Row { title: "自动输入代码"; note: root.automatic ? "生成后自动逐字输出" : "按 A–Z 逐字输入，Esc 终止"; Switch { checked <=> root.automatic; } }
-                Rule {}
+            }
+            HorizontalLayout {
+                height: 148px; spacing: 12px;
+                InputMode {
+                    title: "按键替换输入";
+                    selected: !root.automatic;
+                    choose => { root.automatic = false; }
+                    explanation: "程序拦截 A–Z，不输入原字母。每按一次，改为输入答案的下一个字符。Esc 停止。";
+                    Label { height: 30px; font-size: 13px; color: #9ec4ff; text: "示例   按 A S D   →   输出 int"; }
+                }
+                InputMode {
+                    title: "全自动输入";
+                    selected: root.automatic;
+                    choose => { root.automatic = true; }
+                    explanation: "答案就绪后等待 2 秒，再自动逐字输入完整代码。无需按键，请勿切换窗口。";
+                    if root.automatic: HorizontalLayout {
+                        height: 32px;
+                        Button { text: "调整输入节奏…"; clicked => { root.page = 4; } }
+                        Rectangle {}
+                    }
+                    if !root.automatic: Hint { height: 30px; text: "选中后可调整输入间隔和停顿"; }
+                }
+            }
+            Box {
                 Row { title: "优化缩进"; note: "去掉行首空白，交由编辑器缩进"; Switch { checked <=> root.optimized; } }
                 Rule {}
                 Row { title: "处理自动补全的大括号"; note: "删除编辑器自动插入的右括号"; Switch { checked <=> root.auto-brace; } }
-            }
-            Box {
-                Row {
-                    title: "自动输入节奏"; note: "调整输入间隔、随机抖动和换行停顿";
-                    Rectangle { width: 114px; Button { height: 34px; text: "调整节奏…"; clicked => { root.page = 4; } } }
-                }
             }
             Hint { text: "填空题始终按 F 逐空输入，单选和判断题只显示托盘提示。"; }
             Rectangle {}
@@ -357,7 +405,7 @@ export component SettingsWindow inherits Window {
         Rule {}
         Label {
             height: 32px;
-            color: root.failed ? #b33126 : root.message == "" ? #62728c : #14684e;
+            color: root.failed ? #ff928d : root.message == "" ? #adb6c9 : #69ddb1;
             font-size: 13px;
             wrap: word-wrap;
             text: root.message == "" ? "修改重启后生效。关闭窗口会返回托盘。" : root.message;
