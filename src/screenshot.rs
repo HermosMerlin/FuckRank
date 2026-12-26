@@ -4,23 +4,24 @@
 
 use std::ffi::c_void;
 use std::io::Cursor;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 /// 启用每监视器 DPI 感知 v2，避免高分屏缩放导致截屏不全。
 ///
 /// 若进程已通过 manifest 或更早调用设置过 DPI 感知，系统会返回失败（属正常情况），
 /// 这里仅记录 warn 日志不阻断启动。
 pub fn enable_dpi_awareness() {
-    let result = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let result =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if let Err(e) = result {
         log::warn!("设置 DPI 感知失败（若已由 manifest 指定可忽略）: {e}");
     }
@@ -40,11 +41,12 @@ impl Drop for CaptureGuard {
             if !self.old_obj.is_invalid() && !self.mem_dc.is_invalid() {
                 let _ = SelectObject(self.mem_dc, self.old_obj);
             }
-            if !self.bitmap.is_invalid() {
-                let _ = DeleteObject(self.bitmap);
-            }
             if !self.mem_dc.is_invalid() {
                 let _ = DeleteDC(self.mem_dc);
+            }
+            // 即使恢复原对象失败，删除内存 DC 后也可释放位图。
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap);
             }
             if !self.screen_dc.is_invalid() {
                 let _ = ReleaseDC(HWND::default(), self.screen_dc);
@@ -55,8 +57,18 @@ impl Drop for CaptureGuard {
 
 /// 截取主显示器画面并在内存中编码为 PNG 字节。
 pub fn capture_primary_png() -> Result<Vec<u8>, String> {
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    // 虚拟桌面的原点位于主屏。按当前 DPI 上下文一次取得完整屏幕矩形。
+    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return Err("获取主屏显示区域失败".into());
+    }
+    let rect = info.rcMonitor;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
         return Err(format!("获取主屏分辨率无效: {width}x{height}"));
     }
@@ -97,8 +109,27 @@ pub fn capture_primary_png() -> Result<Vec<u8>, String> {
     }
     guard.old_obj = old_obj;
 
-    unsafe { BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY | CAPTUREBLT) }
-        .map_err(|e| format!("BitBlt 截屏失败: {e}"))?;
+    unsafe {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            rect.left,
+            rect.top,
+            SRCCOPY | CAPTUREBLT,
+        )
+    }
+    .map_err(|e| format!("BitBlt 截屏失败: {e}"))?;
+
+    // GetDIBits 要求位图未选入任何设备上下文。
+    let selected = unsafe { SelectObject(mem_dc, old_obj) };
+    if selected.is_invalid() {
+        return Err("恢复内存 DC 原对象失败".to_string());
+    }
+    guard.old_obj = HGDIOBJ::default();
 
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -127,7 +158,9 @@ pub fn capture_primary_png() -> Result<Vec<u8>, String> {
         )
     };
     if copied == 0 || copied != height {
-        return Err(format!("GetDIBits 读取像素失败: 返回 {copied}，预期 {height}"));
+        return Err(format!(
+            "GetDIBits 读取像素失败: 返回 {copied}，预期 {height}"
+        ));
     }
 
     drop(guard);
@@ -198,11 +231,18 @@ mod tests {
     }
 
     #[test]
-    fn encode_png_produces_valid_signature() {
+    fn encode_png_round_trips_pixels() {
         let rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
         let encoded = encode_png(2, 2, &rgb).expect("应成功编码 2x2 PNG");
         assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(encoded.len() > 24);
+        let decoder = png::Decoder::new(Cursor::new(encoded));
+        let mut reader = decoder.read_info().expect("应成功读取 PNG 信息");
+        let mut decoded = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("应成功解码 PNG");
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        assert_eq!(&decoded[..info.buffer_size()], rgb.as_slice());
     }
 
     #[test]
