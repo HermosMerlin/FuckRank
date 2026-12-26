@@ -15,6 +15,8 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 
 ## 便携版快速开始
 
+在 [GitHub Releases](https://github.com/HermosMerlin/FuckRank/releases) 下载 Windows x64 便携版 `fuckRank.exe`。同名的 `.sha256` 文件用于核对下载完整性，运行时无需保留。
+
 1. 将 `fuckRank.exe` 放在 Windows 10/11 上可写的文件夹里，双击即可启动。发布版不弹控制台，无需安装 Rust 或运行脚本。
 2. 首次运行会在 EXE 旁生成 `config.json` 和 `runtime.log`。右键托盘图标选择“退出”，在配置中填写兼容 OpenAI 的 `base_url`、`model` 和 `api_key`，再双击 EXE。
 3. 更新版本时先从托盘退出，再替换 EXE。分发给他人时只发送 EXE，配置中可能包含两组明文密钥，日志也请留在本机。
@@ -32,6 +34,14 @@ cargo build --release
 也可以直接运行 `build.bat`。如果 `cargo` 不在 `PATH`，它会到 `%USERPROFILE%\.rustup\toolchains\*\bin` 下查找。
 
 Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Cargo 包版本信息。`build.bat` 会额外把 EXE 复制到仓库根目录，不复制配置或日志。`run.bat` 会执行构建并启动根目录版本。
+
+## 发布便携版
+
+推送形如 `v1.0.0` 的版本标签时，[Windows 便携版工作流](https://github.com/HermosMerlin/FuckRank/actions/workflows/release.yml) 会核对 Cargo 包版本、运行测试、构建 Windows x64 程序，再把 `fuckRank.exe` 和 `fuckRank.exe.sha256` 上传到 GitHub Release。普通分支推送不会发布。
+
+1. 确认 `Cargo.toml` 和 `Cargo.lock` 中的项目版本一致，且对应提交已推送到 `main`。
+2. 在待发布的提交上创建并推送同版本标签。例如版本为 `1.0.0` 时，执行 `git tag v1.0.0` 和 `git push origin v1.0.0`。
+3. 只想验证构建时，在 Actions 中选择 **Windows 便携版 → Run workflow**。手动运行只生成保留 7 天的构建产物，不创建标签或 Release。
 
 ## 配置
 
