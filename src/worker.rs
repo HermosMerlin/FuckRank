@@ -733,7 +733,10 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
             }
             WorkerTask::TerminateManual => shared.terminate_manual(),
             WorkerTask::ForceReset => shared.force_reset(),
-            WorkerTask::Quit => {
+            WorkerTask::Restart | WorkerTask::Quit => {
+                shared
+                    .restart
+                    .store(matches!(task, WorkerTask::Restart), Ordering::Release);
                 shared.shutdown();
                 break;
             }
@@ -777,6 +780,24 @@ mod tests {
             assert!(shared.start_fill_locked(2));
         });
         (shared, rx)
+    }
+
+    #[test]
+    fn restart_and_quit_both_stop_output_but_only_restart_relaunches() {
+        for (task, restart) in [(WorkerTask::Restart, true), (WorkerTask::Quit, false)] {
+            let (shared, tray) = filling_worker();
+            let shared = Arc::new(shared);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            tx.send(task).unwrap();
+            drop(tx);
+            run(shared.clone(), rx);
+
+            assert_eq!(shared.restart.load(Ordering::Acquire), restart);
+            assert!(!shared.running.load(Ordering::SeqCst));
+            assert_eq!(shared.sm.snapshot(), (State::Idle, false));
+            assert!(shared.answer().is_none());
+            assert!(matches!(tray.try_iter().last(), Some(TrayCmd::Stop)));
+        }
     }
 
     #[test]

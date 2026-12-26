@@ -13,7 +13,6 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -525,7 +524,6 @@ fn create_window(
     let weak = ui.as_weak();
     let previous = saved.clone();
     let file = path.to_owned();
-    let app = shared.clone();
     ui.on_save(move |restart| {
         let Some(ui) = weak.upgrade() else { return };
         let result = read_form(&ui, previous.borrow().clone()).and_then(|next| {
@@ -537,12 +535,8 @@ fn create_window(
             Ok(next) => {
                 *previous.borrow_mut() = next;
                 message(&ui, false, "配置已保存，重启后生效");
-                if restart {
-                    app.restart.store(true, Ordering::Release);
-                    if worker.send(WorkerTask::Quit).is_err() {
-                        app.restart.store(false, Ordering::Release);
-                        message(&ui, true, "配置已保存，请手动重新启动");
-                    }
+                if restart && worker.send(WorkerTask::Restart).is_err() {
+                    message(&ui, true, "配置已保存，请手动重新启动");
                 }
             }
         }
@@ -761,9 +755,8 @@ mod tests {
                 .unwrap();
                 assert!(matches!(
                     tasks.recv_timeout(Duration::from_secs(3)),
-                    Ok(WorkerTask::Quit)
+                    Ok(WorkerTask::Restart)
                 ));
-                assert!(app.restart.load(Ordering::Acquire));
                 panel.stop();
                 return;
             }

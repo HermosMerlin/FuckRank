@@ -79,6 +79,7 @@ pub(crate) fn run(
     let log_item = MenuItem::new("查看运行日志", true, None);
     let divider = PredefinedMenuItem::separator();
     let reset_item = MenuItem::new("强制重置为空闲", true, None);
+    let restart_item = MenuItem::new("重新部署", true, None);
     let quit_item = MenuItem::new("退出", true, None);
     let separator = PredefinedMenuItem::separator();
 
@@ -90,6 +91,7 @@ pub(crate) fn run(
         &reset_item,
         &log_item,
         &separator,
+        &restart_item,
         &quit_item,
     ]) {
         let _ = started.send(Err(format!("创建托盘菜单失败: {e}")));
@@ -152,6 +154,12 @@ pub(crate) fn run(
                 }
             } else if event.id == reset_id {
                 let _ = worker_tx.send(WorkerTask::ForceReset);
+            } else if event.id == *restart_item.id() {
+                // 直接重启，不保存面板草稿，以免覆盖用户在外部修改的配置。
+                if worker_tx.send(WorkerTask::Restart).is_err() {
+                    log::error!("Failed to send restart request to worker");
+                    notify("重新部署失败，请退出后手动启动程序。");
+                }
             } else if event.id == quit_id {
                 let _ = worker_tx.send(WorkerTask::Quit);
             }

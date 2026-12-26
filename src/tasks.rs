@@ -21,6 +21,8 @@ pub enum WorkerTask {
     TerminateManual,
     /// 强制重置为空闲。
     ForceReset,
+    /// 退出后重新启动当前 EXE，加载磁盘上的配置。
+    Restart,
     /// 退出程序。
     Quit,
 }
