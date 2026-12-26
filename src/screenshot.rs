@@ -23,7 +23,7 @@ pub fn enable_dpi_awareness() {
     let result =
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if let Err(e) = result {
-        log::warn!("设置 DPI 感知失败（若已由 manifest 指定可忽略）: {e}");
+        log::warn!("Failed to set DPI awareness ({:?})", e.code());
     }
 }
 
@@ -168,7 +168,7 @@ pub fn capture_primary_png() -> Result<Vec<u8>, String> {
     let rgb = bgra_to_rgb(&bgra);
     let png_bytes = encode_png(w_u32, h_u32, &rgb)?;
     log::info!(
-        "主屏截图完成: {}x{}，PNG {} 字节",
+        "Captured primary display ({}x{}, {} PNG bytes)",
         w_u32,
         h_u32,
         png_bytes.len()

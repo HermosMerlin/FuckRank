@@ -27,6 +27,15 @@ pub enum PasteError {
     Selection(&'static str),
 }
 
+impl PasteError {
+    pub(crate) fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Read(_) => "clipboard unavailable",
+            Self::Selection(_) => "incomplete selection",
+        }
+    }
+}
+
 impl std::fmt::Display for PasteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -66,7 +75,7 @@ pub fn try_paste() -> Option<String> {
 /// 读取剪贴板文本，带指数退避重试。失败返回空串。
 pub fn safe_paste(retries: usize, base_delay_secs: f64) -> String {
     paste_with_retry(retries, base_delay_secs).unwrap_or_else(|e| {
-        log::error!("读取剪贴板失败: {e}");
+        log::error!("Clipboard read failed: {}", e.diagnostic());
         String::new()
     })
 }

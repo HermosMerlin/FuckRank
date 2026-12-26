@@ -85,7 +85,7 @@ impl QuestionClient {
         }
         let cleaned = parts.join("\n");
         log::info!(
-            "OCR 识别完成: {} 页，{} 字符",
+            "OCR completed ({} pages, {} characters)",
             pages.len(),
             cleaned.chars().count()
         );

@@ -50,7 +50,7 @@ pub fn switch_to_english_layout() -> Option<SavedLayout> {
             WPARAM(0),
             LPARAM(EN_US_LAYOUT),
         ) {
-            log::warn!("切换英文键盘布局失败: {e}");
+            log::warn!("Failed to activate US keyboard layout ({:?})", e.code());
             return None;
         }
         Some(SavedLayout {
@@ -73,7 +73,7 @@ pub fn restore_layout(saved: SavedLayout) {
             WPARAM(0),
             LPARAM(saved.hkl),
         ) {
-            log::warn!("恢复原键盘布局失败: {e}");
+            log::warn!("Failed to restore keyboard layout ({:?})", e.code());
         }
     }
 }
@@ -249,11 +249,11 @@ impl Typer {
 
         for (i, &ch) in chars.iter().enumerate() {
             if cancel() {
-                log::info!("输出被中断，剩余 {} 字符未输出", total - i);
+                log::info!("Typing cancelled with {} characters remaining", total - i);
                 return false;
             }
             if !self.type_char(ch) {
-                log::error!("按键注入失败，目标窗口可能以管理员权限运行或处于安全桌面");
+                log::error!("Key injection failed. Check target window privileges");
                 return false;
             }
 
@@ -274,7 +274,7 @@ impl Typer {
                     );
                     let long_ms = rng.gen_range(min_ms..=max_ms);
                     delay = long_ms as f64 / 1000.0;
-                    log::info!("长思考停顿 {:.1}s", delay);
+                    log::debug!("Pausing for {:.1} seconds", delay);
                 } else {
                     delay *= 6.0;
                 }
@@ -288,7 +288,7 @@ impl Typer {
 
             delay = delay.max(0.01);
             if !sleep_unless_cancelled(delay, cancel) {
-                log::info!("输出被中断");
+                log::info!("Typing cancelled");
                 return false;
             }
         }

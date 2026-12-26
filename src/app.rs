@@ -96,7 +96,11 @@ pub fn run() -> Result<(), String> {
         let (started, status) = bounded(1);
         let panel = crate::gui::Panel::new(path, shared.clone(), tx.clone());
         std::thread::spawn(move || tray::run(tray_rx, tx, started, panel, signal));
-        status.recv().map_err(|_| "托盘线程在启动时意外退出")??;
+        status
+            .recv()
+            .map_err(|_| "托盘线程在启动时意外退出".to_owned())
+            .and_then(|result| result)
+            .inspect_err(|_| log::error!("Failed to start the system tray"))?;
     }
 
     // Worker 线程
@@ -119,39 +123,41 @@ pub fn run() -> Result<(), String> {
         let running = running.clone();
         let last_clip = last_clip.clone();
         let interval = config.clipboard_watch_interval_ms;
-        log::info!("剪贴板监听配置: 间隔 {}ms", interval);
+        log::info!("Clipboard polling interval: {} ms", interval);
         let tray = tray_tx.clone();
         std::thread::spawn(move || {
             clipboard_watch::run(sm, tx, tray, interval, running, last_clip)
         });
     } else {
-        log::info!("剪贴板监听未启用（config.json: clipboard_watch_enabled=false）");
+        log::info!("Clipboard monitoring disabled");
     }
 
     if config.ocr_enabled {
-        log::info!("截屏 OCR 模式已启用（热键 Ctrl+Shift+V）");
+        log::info!("Screenshot OCR enabled (Ctrl+Shift+V)");
     } else {
-        log::info!("截屏 OCR 模式未启用（config.json: ocr_enabled=false）");
+        log::info!("Screenshot OCR disabled");
     }
 
-    log::info!("fuckRank (Rust) 已启动，Ctrl+Alt+G 可强制重置");
+    log::info!("Ready for hotkeys (Ctrl+Alt+G to reset)");
     // 主线程：安装钩子并运行消息循环（WH_KEYBOARD_LL 要求）
     let res = hotkey::run(
         sm,
         worker_tx,
         config.typing_mode == "manual",
         config.ocr_enabled,
-    );
+    )
+    .inspect_err(|_| log::error!("Keyboard hook failed"));
 
     // 无论热键循环正常退出还是出错返回，都执行统一清理
     running.store(false, Ordering::SeqCst);
     let _ = tray_tx.send(TrayCmd::Stop);
     std::thread::sleep(Duration::from_millis(100));
-    log::info!("fuckRank (Rust) 已退出");
+    log::info!("Application stopped");
     if res.is_ok() && shared.restart.load(Ordering::Acquire) {
         drop(instance);
         std::process::Command::new(exe)
             .spawn()
+            .inspect_err(|e| log::error!("Restart failed ({:?})", e.kind()))
             .map_err(|e| format!("重新启动失败：{e}"))?;
     }
     res
@@ -173,6 +179,7 @@ fn wait_error_backoff(sm: &StateMachine, running: &AtomicBool, total: Duration) 
 }
 
 fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
+    let mut last_failure = None;
     while running.load(Ordering::SeqCst) {
         let state = shared.sm.state();
         // 只在灰色(IDLE)或红色(ERROR)时执行检测，避免干扰业务
@@ -181,26 +188,41 @@ fn health_check_loop(shared: Arc<Shared>, running: Arc<AtomicBool>) {
             continue;
         }
 
-        log::info!("正在检测 API...");
+        log::debug!("Checking API connection");
         let (ok, message) = shared.client.health_check();
         if !running.load(Ordering::SeqCst) {
             break;
         }
         if ok {
-            log::info!("[OK] {message}");
+            last_failure = None;
+            log::info!("API connection check passed");
             // 检测成功后不能退出：强制重置会把状态打回 IDLE，
             // 而 IDLE -> READY 只能由这里驱动。
             // 进入 READY 后写标记，把启动前复制的内容从比较基线里隔离掉。
             if shared.sm.transition_from(state, State::Ready) {
-                shared.write_clipboard_marker("健康检查完成");
+                shared.write_clipboard_marker("API check");
             }
         } else {
-            log::error!("[FAIL] {message}");
+            // 连接未配置是首次启动的正常状态。同一故障持续重试时只记录一次。
+            let failure = crate::logging::api_diagnostic(&message);
+            if last_failure.as_ref() != Some(&failure) {
+                if shared.config.api_key.trim().is_empty()
+                    || shared.config.model.trim().is_empty()
+                    || shared.config.base_url.trim().is_empty()
+                {
+                    log::warn!("API setup incomplete");
+                } else {
+                    log::error!("API check failed: {failure}");
+                }
+                last_failure = Some(failure);
+            } else {
+                log::debug!("API check still failing: {failure}");
+            }
             let entered_error = shared.sm.transition_from(state, State::Error);
             if entered_error || (state == State::Error && shared.sm.state() == State::Error) {
                 let _ = shared.tray.send(TrayCmd::SetError(Some(message)));
             }
-            log::info!("10 秒后重新检测...");
+            log::debug!("Retrying in 10 seconds");
             if wait_error_backoff(&shared.sm, &running, Duration::from_secs(10)) {
                 shared.sm.transition_from(State::Error, State::Idle);
             }

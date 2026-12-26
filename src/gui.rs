@@ -62,9 +62,9 @@ impl Panel {
                 if let Some(page) = page {
                     ui.set_page(page);
                 }
-                if let Err(e) = ui.show() {
+                if ui.show().is_err() {
                     sm.set_guard(PANEL, false);
-                    log::error!("显示设置窗口失败：{e}");
+                    log::error!("Failed to show settings");
                     return;
                 }
                 ui.window().with_winit_window(|w| {
@@ -93,6 +93,7 @@ impl Panel {
                 let ui = match create_window(&path, &shared, worker, page) {
                     Ok(ui) => ui,
                     Err(e) => {
+                        log::error!("Failed to create settings window");
                         let _ = tx.send(Err(format!("创建设置窗口失败：{e}")));
                         return;
                     }
@@ -100,8 +101,8 @@ impl Panel {
                 if tx.send(Ok(ui.as_weak())).is_err() {
                     return;
                 }
-                if let Err(e) = slint::run_event_loop_until_quit() {
-                    log::error!("设置窗口消息循环失败：{e}");
+                if slint::run_event_loop_until_quit().is_err() {
+                    log::error!("Settings event loop failed");
                 }
                 shared.sm.set_guard(PANEL, false);
             })
@@ -130,14 +131,14 @@ impl Panel {
             ui.set_detail(detail.into());
             ui.set_indicator(Color::from_argb_encoded(0xff000000 | color));
         }) {
-            log::warn!("无法更新设置窗口状态：{e}");
+            log::warn!("Failed to update settings status: {e}");
         }
     }
 
     pub fn stop(&self) {
         if self.window.is_some() {
             if let Err(e) = slint::quit_event_loop() {
-                log::warn!("关闭设置窗口失败：{e}");
+                log::warn!("Failed to close settings: {e}");
             }
         }
     }
@@ -367,7 +368,7 @@ fn lookup(ui: &SettingsWindow, timer: &slint::Timer, immediate: bool) {
                         ui.set_probe_status(e.into());
                     }
                 }
-            }) { log::warn!("返回连接测试结果失败：{e}"); }
+            }) { log::warn!("Failed to deliver connection test result: {e}"); }
         });
     });
 }
@@ -491,7 +492,7 @@ fn create_window(
     let tray = shared.tray.clone();
     ui.on_toggle_pause(move || {
         if tray.send(TrayCmd::TogglePause).is_err() {
-            log::error!("无法联系托盘线程");
+            log::error!("Tray thread unavailable");
         }
     });
     let sm = shared.sm.clone();

@@ -139,11 +139,11 @@ impl Shared {
             return;
         }
         match crate::clipboard::write_marker(&self.last_clip) {
-            Ok(text) => log::info!(
-                "已写入剪贴板标记（{moment}，{} 字符）",
+            Ok(text) => log::debug!(
+                "Wrote clipboard marker after {moment} ({} characters)",
                 text.chars().count()
             ),
-            Err(e) => log::warn!("写入剪贴板标记失败（{moment}）: {e}"),
+            Err(_) => log::warn!("Failed to write clipboard marker after {moment}"),
         }
     }
 
@@ -159,7 +159,7 @@ impl Shared {
     pub fn auto_check(self: &Arc<Self>, text: String) {
         self.start_request(move |this, epoch| {
             log::info!(
-                "自动检查剪贴板（{} 字符），正在判定题型",
+                "Classifying clipboard text ({} characters)",
                 text.chars().count()
             );
             this.run_auto_check(epoch, text);
@@ -193,22 +193,30 @@ impl Shared {
             }
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&this, epoch))).is_err()
             {
-                this.fail_request(epoch, "内部错误：请求线程异常退出");
+                this.fail_request(
+                    epoch,
+                    "Request thread panicked",
+                    "内部错误：请求线程异常退出",
+                );
             }
         });
     }
 
     fn run_ocr(self: &Arc<Self>, epoch: u64) {
-        log::info!("已触发截屏 OCR 识题");
+        log::info!("Starting screenshot OCR");
         let png = match (self.capture)() {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.fail_request(epoch, &format!("截屏失败: {e}"));
+                self.fail_request(
+                    epoch,
+                    "Screenshot capture failed",
+                    &format!("截屏失败: {e}"),
+                );
                 return;
             }
         };
         if !self.epoch_unchanged(epoch) {
-            log::info!("截屏 OCR 已被强制重置取消");
+            log::info!("Screenshot OCR cancelled by reset");
             return;
         }
 
@@ -217,16 +225,20 @@ impl Shared {
         let ocr_text = match result {
             Ok(text) => text,
             Err(e) => {
-                self.fail_request(epoch, &e);
+                self.fail_request(
+                    epoch,
+                    &format!("OCR failed: {}", crate::logging::api_diagnostic(&e)),
+                    &e,
+                );
                 return;
             }
         };
         if ocr_text.trim().is_empty() {
-            self.reject_request(epoch, "OCR 未识别到文字");
+            self.reject_request(epoch, "OCR returned no text", "OCR 未识别到文字");
             return;
         }
         if !self.epoch_unchanged(epoch) {
-            log::info!("截屏 OCR 已被强制重置取消");
+            log::info!("Screenshot OCR cancelled by reset");
             return;
         }
 
@@ -235,22 +247,33 @@ impl Shared {
                 if self
                     .with_epoch(epoch, || {
                         log::info!(
-                            "已从屏幕提取题目（{} 字符），开始生成答案",
+                            "Extracted question ({} characters), requesting answer",
                             question.chars().count()
                         );
                     })
                     .is_none()
                 {
-                    log::info!("截屏 OCR 已被强制重置取消");
+                    log::info!("Screenshot OCR cancelled by reset");
                     return;
                 }
                 self.request_and_apply(epoch, question);
             }
             Ok(None) => {
-                self.reject_request(epoch, "屏幕上未识别到题目");
+                self.reject_request(
+                    epoch,
+                    "no question detected on screen",
+                    "屏幕上未识别到题目",
+                );
             }
             Err(e) => {
-                self.fail_request(epoch, &e);
+                self.fail_request(
+                    epoch,
+                    &format!(
+                        "Question extraction failed: {}",
+                        crate::logging::api_diagnostic(&e)
+                    ),
+                    &e,
+                );
             }
         }
     }
@@ -260,22 +283,26 @@ impl Shared {
             Ok(class) if class.should_answer() => {
                 if self
                     .with_epoch(epoch, || {
-                        log::info!("题目判定为 {}，开始生成答案", class.name());
+                        log::info!("Detected {}, requesting answer", class.name());
                     })
                     .is_none()
                 {
-                    log::info!("自动检查已被强制重置取消");
+                    log::info!("Classification cancelled by reset");
                     return;
                 }
                 self.request_and_apply(epoch, text);
             }
             Ok(class) => {
                 if FillQuestion::detect(&text).is_some() {
-                    self.reject_request(epoch, "未找到空位，请复制带有占位符的完整题目");
+                    self.reject_request(
+                        epoch,
+                        "no blank placeholders found",
+                        "未找到空位，请复制带有占位符的完整题目",
+                    );
                     return;
                 }
                 self.with_epoch(epoch, || {
-                    log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
+                    log::info!("Skipping {} question", class.name());
                     if self.sm.transition_from(State::Requesting, State::Ready) {
                         let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                     }
@@ -283,7 +310,10 @@ impl Shared {
             }
             Err(e) => {
                 self.with_epoch(epoch, || {
-                    log::warn!("题目判定失败: {e}；回到就绪，可重新复制题目重试");
+                    log::warn!(
+                        "Classification failed: {}",
+                        crate::logging::api_diagnostic(&e)
+                    );
                     if self.sm.transition_from(State::Requesting, State::Ready) {
                         let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                     }
@@ -292,9 +322,9 @@ impl Shared {
         }
     }
 
-    fn reject_request(&self, epoch: u64, reason: &str) {
+    fn reject_request(&self, epoch: u64, diagnostic: &str, reason: &str) {
         self.with_epoch(epoch, || {
-            log::warn!("{reason}");
+            log::warn!("Input rejected: {diagnostic}");
             if self.sm.transition_from(State::Requesting, State::Ready) {
                 let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                 let _ = self.tray.send(TrayCmd::SetError(Some(reason.into())));
@@ -305,7 +335,7 @@ impl Shared {
     fn request_and_apply(self: &Arc<Self>, epoch: u64, text: String) {
         if crate::clipboard::is_marker(&text) {
             // 标记是程序自己写的，不是题目：不要把它送给模型。
-            log::warn!("剪贴板内容是程序标记，不发起请求；请先复制题目");
+            log::warn!("Skipping clipboard marker");
             self.with_epoch(epoch, || {
                 if self.sm.transition_from(State::Requesting, State::Ready) {
                     let _ = self.tray.send(TrayCmd::SetState(State::Ready));
@@ -315,25 +345,32 @@ impl Shared {
         }
 
         if text.trim().is_empty() {
-            self.fail_request(epoch, "剪贴板为空或无有效内容");
+            self.fail_request(epoch, "Empty clipboard input", "剪贴板为空或无有效内容");
             return;
         }
 
         let raw = match self.client.ask(&text) {
             Ok(raw) => raw,
             Err(e) => {
-                self.fail_request(epoch, &e);
+                self.fail_request(
+                    epoch,
+                    &format!(
+                        "Answer request failed: {}",
+                        crate::logging::api_diagnostic(&e)
+                    ),
+                    &e,
+                );
                 return;
             }
         };
 
         // 请求期间被强制重置：丢弃这次结果，不要覆盖 IDLE / 残留答案
         if !self.epoch_unchanged(epoch) {
-            log::info!("请求已被强制重置取消，丢弃本次结果");
+            log::info!("Discarding response after reset");
             return;
         }
         if raw.is_empty() {
-            self.fail_request(epoch, "AI 返回空内容");
+            self.fail_request(epoch, "Empty model response", "AI 返回空内容");
             return;
         }
 
@@ -347,7 +384,7 @@ impl Shared {
                     } else {
                         format!("未取得 {count} 空的有效答案，请连同题干重新复制或截屏")
                     };
-                    self.reject_request(epoch, &reason);
+                    self.reject_request(epoch, "missing or invalid blank answers", &reason);
                     return;
                 }
                 self.with_epoch(epoch, || {
@@ -356,7 +393,7 @@ impl Shared {
                     if self.sm.transition_from(State::Requesting, State::Ready) {
                         let _ = self.tray.send(TrayCmd::SetState(State::Ready));
                     }
-                    log::warn!("答案解析失败或不可显示，保持就绪；请重试");
+                    log::warn!("No usable answer in response");
                 });
             }
             Some(answer) => {
@@ -376,7 +413,7 @@ impl Shared {
                         return self.start_fill_locked(answer.blanks.len());
                     }
                     log::info!(
-                        "答案已就绪: {}，长度 {}",
+                        "Answer ready (type={}, {} characters)",
                         answer.kind.name(),
                         answer.text.chars().count()
                     );
@@ -386,16 +423,16 @@ impl Shared {
                 // 新行为：程序题答案就绪后直接开始模拟输出，无需再按热键确认；
                 // 不想输入时按热键终止（TYPING -> IDLE）。
                 if applied == Some(true) && is_code {
-                    log::info!("程序题答案已就绪，自动进入模拟输出");
+                    log::info!("Starting code output");
                     self.start_output(epoch);
                 }
             }
         }
     }
 
-    fn fail_request(&self, epoch: u64, message: &str) {
+    fn fail_request(&self, epoch: u64, diagnostic: &str, message: &str) {
         let handled = self.with_epoch(epoch, || {
-            log::error!("请求失败: {message}");
+            log::error!("{diagnostic}");
             self.clear_answers();
             let _ = self.tray.send(TrayCmd::SetAnswer(None));
             if self.sm.transition_from(State::Requesting, State::Error) {
@@ -404,7 +441,7 @@ impl Shared {
             }
         });
         if handled.is_none() {
-            log::info!("请求已被强制重置取消，忽略异常: {message}");
+            log::info!("Ignoring request failure after reset");
         }
     }
 
@@ -453,7 +490,7 @@ impl Shared {
             }))
             .is_err()
             {
-                log::error!("输出线程发生异常，恢复为空闲状态");
+                log::error!("Typing thread panicked, returning to idle");
                 this.with_epoch(epoch, || {
                     this.clear_answers();
                     let _ = this.tray.send(TrayCmd::SetAnswer(None));
@@ -467,22 +504,22 @@ impl Shared {
 
     fn run_auto_type(self: &Arc<Self>, epoch: u64) {
         // 给输入法/焦点切换留出 2 秒缓冲，避免首字符丢失
-        log::info!("2 秒后开始输出...");
+        log::info!("Typing starts in 2 seconds");
         if !self.wait_before_typing(epoch, Duration::from_secs(2)) {
-            log::info!("输出已被强制重置取消");
+            log::info!("Typing cancelled by reset");
             return;
         }
 
         let text = { self.lock_ws().cached_answer.clone() };
         if text.is_empty() {
-            log::warn!("缓存为空，无内容可输出");
+            log::warn!("No cached answer to type");
         } else {
             let shared = Arc::clone(self);
             let finished = self.typer.type_text(&text, &|| {
                 !shared.epoch_unchanged(epoch) || !shared.running.load(Ordering::SeqCst)
             });
             if !finished {
-                log::info!("输出已中断，保持空闲");
+                log::info!("Typing interrupted");
             }
         }
 
@@ -492,7 +529,7 @@ impl Shared {
                 let _ = self.tray.send(TrayCmd::SetAnswer(None));
                 if self.sm.transition_from(State::Typing, State::Ready) {
                     let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-                    log::info!("输出完成，系统就绪");
+                    log::info!("Typing completed");
                     true
                 } else {
                     false
@@ -500,7 +537,7 @@ impl Shared {
             })
             .unwrap_or(false);
         if finished_cleanly {
-            self.write_clipboard_marker("答案输出完成");
+            self.write_clipboard_marker("typing");
         }
     }
 
@@ -509,7 +546,7 @@ impl Shared {
             let text = { self.lock_ws().cached_answer.clone() };
             let text = prepare_output_text(&self.config, &text);
             if text.is_empty() {
-                log::warn!("缓存答案为空，无法进入手动输出模式");
+                log::warn!("Cannot start manual typing without a cached answer");
                 return;
             }
             if !self.sm.transition_from(State::Ready, State::Typing) {
@@ -528,7 +565,7 @@ impl Shared {
             if let Some(prev) = prev_layout {
                 restore_layout(prev);
             }
-            log::info!("进入手动输出模式，按 a-z 逐字输出，ESC 终止");
+            log::info!("Manual typing started");
         });
     }
 
@@ -548,7 +585,7 @@ impl Shared {
             None => self.terminate_manual(),
             Some(ch) => {
                 if !self.typer.type_char(ch) {
-                    log::error!("手动输出按键注入失败，目标窗口可能以管理员权限运行或处于安全桌面");
+                    log::error!("Manual key injection failed. Check target window privileges");
                     self.terminate_manual();
                     return;
                 }
@@ -578,7 +615,7 @@ impl Shared {
             total,
             remaining: total,
         });
-        log::info!("填空答案已就绪，共 {total} 空，选好输入框按 F，Esc 取消");
+        log::info!("Ready to fill {total} blanks");
         true
     }
 
@@ -602,7 +639,7 @@ impl Shared {
                 return;
             }
         } else {
-            log::error!("填空按键注入失败，已停止，请检查目标窗口后重新请求");
+            log::error!("Key injection failed while filling a blank. Output stopped");
         }
         drop(ws);
         self.finish_manual(guard);
@@ -625,14 +662,14 @@ impl Shared {
         let transitioned = self.sm.transition_from(State::Typing, State::Ready);
         if transitioned {
             let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-            log::info!("手动输出结束");
+            log::info!("Manual typing finished");
         }
         drop(guard);
         if let Some(saved) = saved_layout {
             restore_layout(saved);
         }
         if transitioned {
-            self.write_clipboard_marker("手动输出完成");
+            self.write_clipboard_marker("manual typing");
         }
     }
 
@@ -652,7 +689,7 @@ impl Shared {
         if let Some(saved) = saved_layout {
             restore_layout(saved);
         }
-        self.write_clipboard_marker("强制重置为空闲");
+        self.write_clipboard_marker("reset");
     }
 
     /// 退出：停止所有后台循环，并让主线程的消息循环退出。
@@ -676,7 +713,7 @@ impl Shared {
         if tid != 0 {
             unsafe {
                 if let Err(e) = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) {
-                    log::warn!("向主线程发送 WM_QUIT 失败: {e}");
+                    log::warn!("Failed to send WM_QUIT to main thread ({:?})", e.code());
                 }
             }
         }
@@ -702,7 +739,7 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
             }
         }
     }
-    log::info!("Worker 线程结束");
+    log::info!("Worker stopped");
 }
 
 /// 纯逻辑：手动模式取下一个字符。

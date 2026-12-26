@@ -153,7 +153,7 @@ impl StateMachine {
         };
         match result {
             Ok(()) => {
-                log::info!("状态切换: {}", target.name());
+                log::debug!("State changed to {}", target.name());
                 self.notify(target);
                 true
             }
@@ -161,7 +161,7 @@ impl StateMachine {
                 if let Some(exp) = expected {
                     if from != exp {
                         log::debug!(
-                            "跳过转换(预期 {}, 实际 {}): -> {}",
+                            "Skipped transition to {2}: expected {0}, found {1}",
                             exp.name(),
                             from.name(),
                             target.name()
@@ -169,7 +169,7 @@ impl StateMachine {
                         return false;
                     }
                 }
-                log::debug!("无效转换: {} -> {}", from.name(), target.name());
+                log::debug!("Invalid transition: {} -> {}", from.name(), target.name());
                 false
             }
         }
@@ -190,7 +190,7 @@ impl StateMachine {
             *guard = (State::Idle, false);
             old
         };
-        log::info!("强制重置: {} -> IDLE", old.name());
+        log::info!("Forced reset: {} -> IDLE", old.name());
         self.notify(State::Idle);
     }
 

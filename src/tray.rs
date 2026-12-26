@@ -184,14 +184,14 @@ pub(crate) fn run(
                 TrayCmd::Stop => {
                     panel.stop();
                     let _ = tray.set_visible(false);
-                    log::info!("托盘已停止");
+                    log::info!("Tray stopped");
                     return;
                 }
             }
         }
         if toggle {
             if !panel.toggle_pause() {
-                log::info!("当前任务尚未结束，暂不能暂停");
+                log::info!("Cannot pause during a task");
             }
             pause_item.set_checked(panel.paused());
             changed = true;
@@ -200,7 +200,7 @@ pub(crate) fn run(
             if matches!(state, State::Typing | State::Requesting) {
                 // 输出时弹窗会抢走焦点，不能让后续文字打进设置窗口。
                 page = None;
-                log::info!("任务进行中，暂不打开控制面板");
+                log::info!("Cannot open settings during a task");
             } else if let Err(e) = panel.open(page.take()) {
                 notify(&e);
             }
@@ -235,11 +235,11 @@ pub(crate) fn run(
                     .map(FillProgress::tooltip)
                     .unwrap_or_else(|| format_tooltip(last_error.as_deref()))
             };
-            if let Err(e) = tray.set_icon(Some(icon)) {
-                log::warn!("更新托盘图标失败: {e}");
+            if tray.set_icon(Some(icon)).is_err() {
+                log::warn!("Tray icon update failed");
             }
-            if let Err(e) = tray.set_tooltip(Some(tooltip)) {
-                log::warn!("更新托盘提示失败: {e}");
+            if tray.set_tooltip(Some(tooltip)).is_err() {
+                log::warn!("Tray tooltip update failed");
             }
         }
 
@@ -255,7 +255,10 @@ pub(crate) fn run(
         match unsafe { WaitForSingleObject(HANDLE(signal.as_raw_handle()), 16) } {
             WAIT_OBJECT_0 => open = true,
             WAIT_FAILED => {
-                log::error!("等待设置事件失败：{}", std::io::Error::last_os_error());
+                log::error!(
+                    "Failed to wait for settings event ({:?})",
+                    std::io::Error::last_os_error().raw_os_error()
+                );
                 let _ = worker_tx.send(WorkerTask::Quit);
                 return;
             }

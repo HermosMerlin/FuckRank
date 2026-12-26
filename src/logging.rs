@@ -31,6 +31,36 @@ fn redact(mut message: String, keys: &[String]) -> String {
     message
 }
 
+/// 接口错误的原文只用于界面。日志只保留已知类别和状态码，不记录服务端返回的详情。
+pub fn api_diagnostic(message: &str) -> String {
+    if let Some((_, value)) = message.split_once("状态码 ") {
+        if let Some(code @ 100..=599) = value
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            return format!("HTTP {code}");
+        }
+    }
+    let category = match message {
+        "API 连接超时" => "connection timed out",
+        s if s.starts_with("无法连接到 API") => "connection failed",
+        s if s.starts_with("API Key 无效") => "authentication or permission denied",
+        s if s.starts_with("配置缺少") => "incomplete configuration",
+        s if s.starts_with("OCR 缺少") => "missing OCR credentials",
+        s if s.starts_with("OCR 识别失败") => "OCR service error",
+        s if s.starts_with("HTTP 请求失败") => "HTTP transport error",
+        s if s.contains("截断") => "truncated response",
+        s if s.contains("JSON") => "invalid JSON response",
+        s if s.contains("空 choices") => "empty choices",
+        s if s.starts_with("模型列表") || s.starts_with("接口未返回") => {
+            "invalid model list"
+        }
+        _ => "invalid response",
+    };
+    category.into()
+}
+
 pub fn init(path: &Path) -> Result<(), String> {
     file_logger(path)
         .try_init()
@@ -116,6 +146,21 @@ fn file_logger(path: &Path) -> env_logger::Builder {
 mod tests {
     use super::*;
     use log::{Level, Log, Record};
+
+    #[test]
+    fn diagnostics_never_copy_remote_messages() {
+        let error = crate::http::format_api_error("答题请求失败", 429, "private data");
+        assert_eq!(api_diagnostic(&error), "HTTP 429");
+        assert_eq!(api_diagnostic("API 连接超时"), "connection timed out");
+        assert_eq!(
+            api_diagnostic("OCR 识别失败: 返回内容"),
+            "OCR service error"
+        );
+        assert_eq!(
+            api_diagnostic("状态码 malformed private data"),
+            "invalid response"
+        );
+    }
 
     #[test]
     fn configured_levels_filter_by_severity() {

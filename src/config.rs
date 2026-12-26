@@ -201,20 +201,16 @@ impl Config {
                     Ok(v) => data = Some(v),
                     Err(e) => {
                         log::error!(
-                            "配置文件 JSON 损坏，已保持原文件不变并回退默认配置: {} ({})",
-                            p.display(),
-                            e
+                            "Invalid config.json at line {}, column {}. Using defaults",
+                            e.line(),
+                            e.column()
                         );
                         return Config::default();
                     }
                 },
                 Ok(_) => {}
                 Err(e) => {
-                    log::error!(
-                        "读取配置文件失败，已保持原文件不变并回退默认配置: {} ({})",
-                        p.display(),
-                        e
-                    );
+                    log::error!("Cannot read config.json ({:?}). Using defaults", e.kind());
                     return Config::default();
                 }
             }
@@ -225,12 +221,12 @@ impl Config {
             match serde_json::to_string_pretty(&template) {
                 Ok(text) => {
                     if let Err(e) = write_atomic(p, &format!("{text}\n")) {
-                        log::error!("写出配置模板失败: {} ({})", p.display(), e);
+                        log::error!("Cannot create config.json ({:?})", e.kind());
                     } else {
-                        log::warn!("已自动生成配置模板: {}", p.display());
+                        log::warn!("Created default config.json");
                     }
                 }
-                Err(e) => log::error!("序列化配置模板失败: {e}"),
+                Err(e) => log::error!("Cannot serialize default configuration: {e}"),
             }
             data = Some(template);
         }
@@ -277,12 +273,12 @@ impl Config {
                 match serde_json::to_string_pretty(&data) {
                     Ok(text) => {
                         if let Err(e) = write_atomic(p, &format!("{text}\n")) {
-                            log::error!("更新配置字段后写盘失败: {} ({})", p.display(), e);
+                            log::error!("Cannot save migrated config.json ({:?})", e.kind());
                         } else {
-                            log::info!("已更新配置文件字段: {}", p.display());
+                            log::info!("Migrated config.json");
                         }
                     }
-                    Err(e) => log::error!("更新配置字段后序列化失败: {e}"),
+                    Err(e) => log::error!("Cannot serialize migrated configuration: {e}"),
                 }
             }
         }
@@ -415,7 +411,7 @@ fn normalize_enum(key: &str, raw: String, allowed: &[&str], default: &str) -> St
     if allowed.contains(&norm.as_str()) {
         norm
     } else {
-        log::warn!("配置项 {key} 值无效 ({raw:?})，已回退默认值 {default:?}");
+        log::warn!("Invalid {key}, using {default}");
         default.to_string()
     }
 }

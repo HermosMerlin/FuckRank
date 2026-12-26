@@ -75,7 +75,7 @@ impl QuestionClient {
             Some(fill) => {
                 let count = fill.count();
                 if count == 0 {
-                    log::warn!("填空位置缺失，请复制带有占位符的完整题目");
+                    log::warn!("No blank placeholders found in selection");
                     return Ok("[[UNSUPPORTED]]".into());
                 }
                 let system = fill_system_content(&self.config, count);

@@ -242,7 +242,6 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     let message = wparam.0 as u32;
     let is_keydown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-    let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
     let self_injected = is_self_injected(kb.flags.0, kb.dwExtraInfo);
 
     if !self_injected && is_keydown && kb.vkCode == VK_G.0 as u32 {
@@ -313,20 +312,8 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 shift,
             )
         });
-    if !filling && (state == State::Typing || kb.vkCode == VK_G.0 as u32) {
-        log::debug!(
-            "hook: vk=0x{:02X} keydown={} self_injected={} (raw_injected={}, extra=0x{:X}) manual={} state={} mod={} shift={} action={:?}",
-            kb.vkCode,
-            is_keydown,
-            self_injected,
-            injected,
-            kb.dwExtraInfo,
-            ctx.manual_mode,
-            state.name(),
-            ctrl_or_alt_or_win,
-            shift,
-            action
-        );
+    if state == State::Typing && !self_injected && is_keydown {
+        log::trace!("Typing hook action: {action:?}");
     }
     match action {
         ManualHookAction::SuppressTerminate => {
@@ -352,7 +339,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     })) {
         Ok(res) => res,
         Err(_) => {
-            log::error!("键盘钩子回调发生 panic，已回退放行");
+            log::error!("Keyboard hook panicked, passing event through");
             None
         }
     };
@@ -385,9 +372,9 @@ pub fn run(
             .map_err(|e| format!("GetModuleHandleW 失败: {e}"))?;
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0)
             .map_err(|e| format!("注册热键钩子失败: {e}"))?;
-        log::info!("热键 Ctrl+Alt+G 已注册（manual_mode={manual_mode}）");
+        log::info!("Registered Ctrl+Alt+G (manual={manual_mode})");
         if ocr_enabled {
-            log::info!("热键 Ctrl+Shift+V（截屏 OCR）已注册");
+            log::info!("Registered Ctrl+Shift+V for screenshot OCR");
         }
 
         let mut msg = MSG::default();
@@ -401,7 +388,7 @@ pub fn run(
         }
 
         let _ = UnhookWindowsHookEx(hook);
-        log::info!("热键监听已结束");
+        log::info!("Keyboard hook stopped");
     }
     Ok(())
 }

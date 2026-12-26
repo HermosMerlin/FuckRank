@@ -117,21 +117,21 @@ pub fn run(
             }
             match startup_action(&text) {
                 StartupAction::Marker => log::info!(
-                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为程序标记，忽略",
+                    "Watching clipboard every {} ms, ignoring initial marker",
                     interval.as_millis()
                 ),
                 StartupAction::Empty => log::info!(
-                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板为空",
+                    "Watching clipboard every {} ms, initially empty",
                     interval.as_millis()
                 ),
                 StartupAction::Seen(text) => log::info!(
-                    "剪贴板监听已启动（间隔 {}ms）；启动时剪贴板 {} 字符已记为已见，不处理启动前内容",
+                    "Watching clipboard every {} ms, skipping {} existing characters",
                     interval.as_millis(),
                     text.chars().count()
                 ),
             }
         }
-        Err(e) => log::warn!("启动时读取剪贴板失败: {e}"),
+        Err(e) => log::warn!("Initial clipboard read failed: {}", e.diagnostic()),
     }
 
     let mut read_failures: u64 = 0;
@@ -153,10 +153,10 @@ pub fn run(
         if sm.state() == State::Ready {
             if let Some(text) = held.take() {
                 if is_marker(&text) {
-                    log::debug!("暂存内容为程序标记，丢弃");
+                    log::debug!("Discarded pending clipboard marker");
                 } else {
                     log::info!(
-                        "状态已就绪，处理暂存的剪贴板内容（{} 字符）",
+                        "Dispatching pending clipboard text ({} characters)",
                         text.chars().count()
                     );
                     if tx.send(WorkerTask::AutoCheck(text)).is_err() {
@@ -179,7 +179,7 @@ pub fn run(
         let snapshot = match try_paste_result() {
             Ok(text) => {
                 if read_failures > 0 {
-                    log::info!("剪贴板读取已恢复");
+                    log::info!("Clipboard access restored");
                     read_failures = 0;
                 }
                 text
@@ -188,7 +188,10 @@ pub fn run(
                 read_failures += 1;
                 // 首次失败立刻提示，之后每分钟（约 40 次）提示一次，避免刷屏。
                 if read_failures == 1 || read_failures.is_multiple_of(40) {
-                    log::warn!("读取剪贴板失败（连续 {read_failures} 次）: {e}");
+                    log::warn!(
+                        "Clipboard read failed {read_failures} times: {}",
+                        e.diagnostic()
+                    );
                     if let PasteError::Selection(msg) = e {
                         if sm.state() == State::Ready {
                             let _ = tray.send(TrayCmd::SetError(Some(msg.into())));
@@ -219,7 +222,7 @@ pub fn run(
             SnapshotAction::Unchanged => {}
             SnapshotAction::Dispatch(text) => {
                 log::info!(
-                    "检测到剪贴板更新（{} 字符），交给 Worker 判定题型",
+                    "Dispatching clipboard text ({} characters)",
                     text.chars().count()
                 );
                 if tx.send(WorkerTask::AutoCheck(text)).is_err() {
@@ -228,7 +231,7 @@ pub fn run(
             }
             SnapshotAction::Hold(text) => {
                 log::info!(
-                    "检测到剪贴板更新（{} 字符），但状态为 {}；暂存，就绪后处理",
+                    "Holding clipboard text ({} characters) while {}",
                     text.chars().count(),
                     sm.state().name()
                 );
@@ -236,17 +239,17 @@ pub fn run(
             }
             SnapshotAction::Ignore(text) => {
                 log::info!(
-                    "检测到剪贴板更新（{} 字符），但当前状态为 {}（等待答案/输出）；忽略本次复制，不排队",
+                    "Discarding clipboard text ({} characters) while {}",
                     text.chars().count(),
                     sm.state().name()
                 );
             }
             SnapshotAction::Marker => {
-                log::debug!("剪贴板为程序写入的标记，已更新基线");
+                log::debug!("Clipboard marker acknowledged");
             }
         }
     }
-    log::info!("剪贴板监听已停止");
+    log::info!("Clipboard monitor stopped");
 }
 
 #[cfg(test)]
