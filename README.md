@@ -63,6 +63,9 @@ cargo build --release
 | `clipboard_watch_enabled` | `true` | 是否启用剪贴板监听 |
 | `clipboard_watch_interval_ms` | `1500` | 剪贴板轮询间隔 |
 | `health_check_mode` | `"models"` | `models` 请求 `/models` 探活（不支持的网关可改用 `passive`）；`passive` 仅校验必填配置并跳过探活 |
+| `ocr_enabled` | `true` | 是否启用 `Ctrl+Shift+V` 截屏 OCR 识题模式 |
+| `ocr_base_url` | `"https://api.deepseek.com"` | DeepSeek 官方 OCR 接口地址 |
+| `ocr_api_key` | `""` | OCR 专用 API Key；留空时复用 `api_key` |
 
 ## 使用
 
@@ -78,6 +81,7 @@ start-hidden.vbs   :: 后台运行，日志追加到 runtime.log
 | 当前状态 | 按键 | 效果 |
 |---|---|---|
 | 就绪，包括托盘正在显示单选题或判断题答案时 | `Ctrl+Alt+G` | 读取剪贴板并请求答案 |
+| 就绪（需开启 `ocr_enabled`） | `Ctrl+Shift+V` | 截取主屏 → DeepSeek 官方 OCR → 提取当前题目 → 请求答案 |
 | [填空题待命](#程序填空题)，托盘显示数字或 `+` | 单按 `F` | 向当前输入框发送一整空，等待你选择下一框 |
 | 代码题手动输出 | `A`–`Z` | 每次输入一个字符 |
 | 填空题待命或代码题手动输出 | `Esc` | 丢弃剩余内容，回到就绪 |
@@ -105,6 +109,17 @@ PTA 框选时，工具在本机用剪贴板 HTML 定位输入框，和纯文本�
 | 托盘提示代码未展开或无法定位空位 | 一次只框选一道完整题目。长代码可以点「复制内容」，需要题干或样例时先展开代码再一起框选。 |
 | 托盘提示没有取得有效答案 | 每空只接受单行文本。答案数量不符、格式错误或含控制字符时，整题都不会输入。补全题干后重新复制，或在就绪时按 `Ctrl+Alt+G` 重试。 |
 | 托盘数字和页面空数对不上 | 先按 `Esc` 结束本轮，再检查复制范围和占位符。程序按题面顺序输出，不会检测哪些框已填过。 |
+
+## 截屏 OCR 模式
+
+开启 `ocr_enabled`（默认 `true`）时，在 `READY` 状态下按 `Ctrl+Shift+V` 会：
+
+1. 在内存中截取主显示器画面并编码为 PNG（不写入临时文件，不碰剪贴板）；
+2. 调用 DeepSeek 官方 OCR 接口（`{ocr_base_url}/v1/tools/ocr`）识别屏幕文字；
+3. 将识别结果交给主对话模型筛选出当前正在作答的一道题目；
+4. 直接走已有答题流程：代码题自动进入输出，填空题进入按 `F` 逐空填写，单选/判断题只更新托盘图标；无题时提示原因并回到 `READY`。
+
+**快捷键提示**：`Ctrl+Shift+V` 启用后会被全局钩子吞掉，前台浏览器或编辑器的“纯文本粘贴”将不会触发。如果与你的日常粘贴习惯冲突，请在 `config.json` 中将 `ocr_enabled` 设为 `false`。
 
 ## 剪贴板监听
 
@@ -164,6 +179,7 @@ src/
 ├── typer.rs             键盘模拟
 ├── clipboard.rs         剪贴板读写与标记
 ├── pta.rs               从浏览器选区还原程序填空位置
+├── screenshot.rs        主屏截图与内存 PNG 编码
 ├── clipboard_watch.rs   剪贴板监听
 ├── hotkey.rs            全局热键
 ├── tray.rs              托盘
@@ -172,6 +188,7 @@ src/
 └── tasks.rs             线程间消息
 tests/
 ├── clipboard_feature.rs 监听链路端到端
+├── ocr_feature.rs       截屏 OCR 链路端到端
 └── output_control.rs    输出终止与标记保护
 ```
 
