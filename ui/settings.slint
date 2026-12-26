@@ -12,7 +12,17 @@ component Hint inherits Label {
     font-size: 12px;
 }
 
+component ChangeDot inherits Rectangle {
+    width: 7px; height: 7px;
+    border-radius: 4px;
+    background: #ffc076;
+    accessible-role: text;
+    accessible-label: "未保存";
+}
+
 component NavItem inherits Rectangle {
+    in property <bool> modified;
+    if modified: ChangeDot { x: parent.width - 17px; }
     in property <string> title;
     in property <image> glyph;
     in property <bool> active;
@@ -21,7 +31,7 @@ component NavItem inherits Rectangle {
     border-radius: 8px;
     background: active ? #2b3e61 : touch.has-hover ? #2c303d : transparent;
     accessible-role: button;
-    accessible-label: title;
+    accessible-label: title + (modified ? "，有未保存的修改" : "");
     accessible-action-default => { root.clicked(); }
     HorizontalLayout {
         padding-left: 14px;
@@ -33,6 +43,8 @@ component NavItem inherits Rectangle {
 }
 
 component Row inherits Rectangle {
+    in property <bool> modified;
+    if modified: ChangeDot { x: -13px; }
     in property <string> title;
     in property <string> note;
     height: 48px;
@@ -41,7 +53,7 @@ component Row inherits Rectangle {
         VerticalLayout {
             alignment: center;
             spacing: 2px;
-            Label { text: root.title; font-weight: 500; }
+            Label { text: root.title; font-weight: 500; color: root.modified ? #ffcd92 : #f1f3fa; }
             if root.note != "": Hint { text: root.note; }
         }
         @children
@@ -93,6 +105,8 @@ component KeyCap inherits Rectangle {
 }
 
 component InputMode inherits Rectangle {
+    in property <bool> modified;
+    if modified && selected: ChangeDot { x: parent.width - 22px; y: 21px; }
     in property <bool> selected;
     in property <string> title;
     in property <string> explanation;
@@ -123,6 +137,30 @@ component InputMode inherits Rectangle {
         Label { text: root.explanation; vertical-alignment: top; color: #c4cee1; wrap: word-wrap; font-size: 13px; }
         @children
     }
+}
+
+struct SavedForm {
+    custom: bool,
+    endpoint: string,
+    api-key: string,
+    model: string,
+    languages: [string],
+    language: string,
+    automatic: bool,
+    optimized: bool,
+    auto-brace: bool,
+    delay: string,
+    jitter: bool,
+    jitter-range: string,
+    long-pause: bool,
+    chance: string,
+    pause-min: string,
+    pause-max: string,
+    watch: bool,
+    interval: string,
+    ocr: bool,
+    ocr-endpoint: string,
+    ocr-key: string,
 }
 
 export component SettingsWindow inherits Window {
@@ -213,6 +251,80 @@ export component SettingsWindow inherits Window {
     callback open-files(bool);
     callback toggle-pause;
 
+    // 以最后一次成功保存时的表单为准，保留未通过校验的输入，忽略探测进度等临时状态。
+    private property <SavedForm> saved;
+    pure callback same-languages([string], [string]) -> bool;
+    public function remember-saved() {
+        root.saved = {
+            custom: root.custom,
+            endpoint: root.endpoint,
+            api-key: root.api-key,
+            model: root.model,
+            languages: root.languages,
+            language: root.language,
+            automatic: root.automatic,
+            optimized: root.optimized,
+            auto-brace: root.auto-brace,
+            delay: root.delay,
+            jitter: root.jitter,
+            jitter-range: root.jitter-range,
+            long-pause: root.long-pause,
+            chance: root.chance,
+            pause-min: root.pause-min,
+            pause-max: root.pause-max,
+            watch: root.watch,
+            interval: root.interval,
+            ocr: root.ocr,
+            ocr-endpoint: root.ocr-endpoint,
+            ocr-key: root.ocr-key,
+        };
+    }
+
+    private property <bool> custom-modified: root.custom != root.saved.custom || (!root.custom && root.endpoint != root.saved.endpoint);
+    private property <bool> endpoint-modified: root.custom && root.endpoint != root.saved.endpoint;
+    private property <bool> api-key-modified: root.api-key != root.saved.api-key;
+    private property <bool> model-modified: root.model != root.saved.model;
+    out property <int> connection-edits:
+        (root.custom-modified ? 1 : 0) + (root.endpoint-modified ? 1 : 0) + (root.api-key-modified ? 1 : 0)
+        + (root.model-modified ? 1 : 0);
+
+    private property <bool> language-modified: root.language != root.saved.language || (root.adding && root.new-language != "")
+        || !root.same-languages(root.languages, root.saved.languages);
+    private property <bool> automatic-modified: root.automatic != root.saved.automatic;
+    private property <bool> optimized-modified: root.optimized != root.saved.optimized;
+    private property <bool> auto-brace-modified: root.auto-brace != root.saved.auto-brace;
+    out property <int> output-edits:
+        (root.language-modified ? 1 : 0) + (root.automatic-modified ? 1 : 0) + (root.optimized-modified ? 1 : 0)
+        + (root.auto-brace-modified ? 1 : 0);
+
+    private property <bool> delay-modified: root.delay != root.saved.delay;
+    private property <bool> jitter-modified: root.jitter != root.saved.jitter || root.jitter-range != root.saved.jitter-range;
+    private property <bool> long-pause-modified: root.long-pause != root.saved.long-pause;
+    private property <bool> chance-modified: root.chance != root.saved.chance;
+    private property <bool> pause-min-modified: root.pause-min != root.saved.pause-min;
+    private property <bool> pause-max-modified: root.pause-max != root.saved.pause-max;
+    out property <int> timing-edits:
+        (root.delay-modified ? 1 : 0) + (root.jitter-modified ? 1 : 0) + (root.long-pause-modified ? 1 : 0)
+        + (root.chance-modified ? 1 : 0) + (root.pause-min-modified ? 1 : 0) + (root.pause-max-modified ? 1 : 0);
+
+    private property <bool> watch-modified: root.watch != root.saved.watch;
+    private property <bool> interval-modified: root.interval != root.saved.interval;
+    private property <bool> ocr-modified: root.ocr != root.saved.ocr;
+    private property <bool> ocr-endpoint-modified: root.ocr-endpoint != root.saved.ocr-endpoint;
+    private property <bool> ocr-key-modified: root.ocr-key != root.saved.ocr-key;
+    out property <int> watch-edits:
+        (root.watch-modified ? 1 : 0) + (root.interval-modified ? 1 : 0) + (root.ocr-modified ? 1 : 0)
+        + (root.ocr-endpoint-modified ? 1 : 0) + (root.ocr-key-modified ? 1 : 0);
+
+    out property <int> edit-count: root.connection-edits + root.output-edits + root.timing-edits + root.watch-edits;
+    out property <bool> can-revert: root.edit-count > 0;
+    changed can-revert => {
+        if !root.can-revert && root.failed && root.page != 5 {
+            root.failed = false;
+            root.message = "";
+        }
+    }
+
     Rectangle {
         x: 0;
         width: 174px;
@@ -231,9 +343,9 @@ export component SettingsWindow inherits Window {
             }
             Rectangle { height: 19px; }
             NavItem { title: "概览"; glyph: @image-url("icons/home.svg"); active: root.page == 0; clicked => { root.page = 0; } }
-            NavItem { title: "模型连接"; glyph: @image-url("icons/model.svg"); active: root.page == 1; clicked => { root.page = 1; } }
-            NavItem { title: "输出设置"; glyph: @image-url("icons/keyboard.svg"); active: root.page == 2 || root.page == 4; clicked => { root.page = 2; } }
-            NavItem { title: "监听与识别"; glyph: @image-url("icons/tune.svg"); active: root.page == 3; clicked => { root.page = 3; } }
+            NavItem { title: "模型连接"; modified: root.connection-edits > 0; glyph: @image-url("icons/model.svg"); active: root.page == 1; clicked => { root.page = 1; } }
+            NavItem { title: "输出设置"; modified: root.output-edits + root.timing-edits > 0; glyph: @image-url("icons/keyboard.svg"); active: root.page == 2 || root.page == 4; clicked => { root.page = 2; } }
+            NavItem { title: "监听与识别"; modified: root.watch-edits > 0; glyph: @image-url("icons/tune.svg"); active: root.page == 3; clicked => { root.page = 3; } }
             Rectangle {}
             NavItem { title: "日志设置"; glyph: @image-url("icons/log.svg"); active: root.page == 5; clicked => { root.page = 5; } }
             NavItem { title: "程序目录"; glyph: @image-url("icons/folder.svg"); clicked => { root.open-files(false); } }
@@ -291,7 +403,7 @@ export component SettingsWindow inherits Window {
             spacing: 12px;
             Box {
                 Row {
-                    title: "服务商";
+                    title: "服务商"; modified: root.custom-modified;
                     Rectangle { width: 360px; ComboBox {
                         width: parent.width; height: 34px;
                         model: ["DeepSeek", "自定义 OpenAI 兼容接口"];
@@ -307,14 +419,14 @@ export component SettingsWindow inherits Window {
                 }
                 if root.custom: Rule {}
                 if root.custom: Row {
-                    title: "API 地址";
+                    title: "API 地址"; modified: root.endpoint-modified;
                     Field { width: 360px; text <=> root.endpoint; placeholder-text: "https://example.com/v1"; edited => { root.change-address(); } }
                 }
                 Rule {}
-                Row { title: "API 密钥"; Field { width: 360px; text <=> root.api-key; input-type: password; placeholder-text: "填写后自动获取模型列表"; edited => { root.lookup(false); } } }
+                Row { title: "API 密钥"; modified: root.api-key-modified; Field { width: 360px; text <=> root.api-key; input-type: password; placeholder-text: "填写后自动获取模型列表"; edited => { root.lookup(false); } } }
                 Rule {}
                 Row {
-                    title: "模型 ID";
+                    title: "模型 ID"; modified: root.model-modified;
                     if root.models.length > 0: Rectangle { width: 238px; ComboBox {
                         width: parent.width; height: 34px;
                         model: root.models;
@@ -337,7 +449,7 @@ export component SettingsWindow inherits Window {
             spacing: 12px;
             Box {
                 Row {
-                    title: "答案语言";
+                    title: "答案语言"; modified: root.language-modified;
                     if !root.adding: Rectangle { width: 210px; ComboBox {
                         width: parent.width; height: 34px;
                         model: root.languages; current-index <=> root.language-index;
@@ -355,6 +467,7 @@ export component SettingsWindow inherits Window {
             HorizontalLayout {
                 height: 148px; spacing: 12px;
                 InputMode {
+                    modified: root.automatic-modified;
                     title: "按键替换输入";
                     selected: !root.automatic;
                     choose => { root.automatic = false; }
@@ -362,22 +475,24 @@ export component SettingsWindow inherits Window {
                     Label { height: 30px; font-size: 13px; color: #9ec4ff; text: "示例   按 A S D   →   输出 int"; }
                 }
                 InputMode {
+                    modified: root.automatic-modified;
                     title: "全自动输入";
                     selected: root.automatic;
                     choose => { root.automatic = true; }
                     explanation: "答案就绪后等待 2 秒，再自动逐字输入完整代码。无需按键，请勿切换窗口。";
-                    if root.automatic: HorizontalLayout {
-                        height: 32px;
+                    if root.automatic || root.timing-edits > 0: HorizontalLayout {
+                        height: 32px; spacing: 8px;
                         Button { text: "调整输入节奏…"; clicked => { root.page = 4; } }
+                        if root.timing-edits > 0: Rectangle { width: 7px; ChangeDot {} }
                         Rectangle {}
                     }
-                    if !root.automatic: Hint { height: 30px; text: "选中后可调整输入间隔和停顿"; }
+                    if !root.automatic && root.timing-edits == 0: Hint { height: 30px; text: "选中后可调整输入间隔和停顿"; }
                 }
             }
             Box {
-                Row { title: "优化缩进"; note: "去掉行首空白，交由编辑器缩进"; Switch { checked <=> root.optimized; } }
+                Row { title: "优化缩进"; modified: root.optimized-modified; note: "去掉行首空白，交由编辑器缩进"; Switch { checked <=> root.optimized; } }
                 Rule {}
-                Row { title: "处理自动补全的大括号"; note: "删除编辑器自动插入的右括号"; Switch { checked <=> root.auto-brace; } }
+                Row { title: "处理自动补全的大括号"; modified: root.auto-brace-modified; note: "删除编辑器自动插入的右括号"; Switch { checked <=> root.auto-brace; } }
             }
             Hint { text: "填空题始终按 F 逐空输入，单选和判断题只显示托盘提示。"; }
             Rectangle {}
@@ -385,18 +500,18 @@ export component SettingsWindow inherits Window {
         if root.page == 4: VerticalLayout {
             spacing: 12px;
             Box {
-                Row { title: "输入间隔（毫秒）"; Field { width: 164px; input-type: number; text <=> root.delay; } }
+                Row { title: "输入间隔（毫秒）"; modified: root.delay-modified; Field { width: 164px; input-type: number; text <=> root.delay; } }
                 Rule {}
-                Row { title: "随机抖动范围（± 毫秒）"; Field { width: 164px; enabled: root.jitter; input-type: number; text <=> root.jitter-range; } Switch { checked <=> root.jitter; } }
+                Row { title: "随机抖动范围（± 毫秒）"; modified: root.jitter-modified; Field { width: 164px; enabled: root.jitter; input-type: number; text <=> root.jitter-range; } Switch { checked <=> root.jitter; } }
             }
             Box {
-                Row { title: "换行时随机长停顿"; Switch { checked <=> root.long-pause; } }
+                Row { title: "换行时随机长停顿"; modified: root.long-pause-modified; Switch { checked <=> root.long-pause; } }
                 Rule {}
-                Row { title: "停顿概率"; note: "输入 0 到 1 的数，例如 0.3 表示 30%"; Field { width: 164px; enabled: root.long-pause; text <=> root.chance; } }
+                Row { title: "停顿概率"; modified: root.chance-modified; note: "输入 0 到 1 的数，例如 0.3 表示 30%"; Field { width: 164px; enabled: root.long-pause; text <=> root.chance; } }
                 Rule {}
-                Row { title: "最短停顿（毫秒）"; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-min; } }
+                Row { title: "最短停顿（毫秒）"; modified: root.pause-min-modified; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-min; } }
                 Rule {}
-                Row { title: "最长停顿（毫秒）"; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-max; } }
+                Row { title: "最长停顿（毫秒）"; modified: root.pause-max-modified; Field { width: 164px; enabled: root.long-pause; input-type: number; text <=> root.pause-max; } }
             }
             HorizontalLayout {
                 height: 32px;
@@ -456,16 +571,16 @@ export component SettingsWindow inherits Window {
         if root.page == 3: VerticalLayout {
             spacing: 12px;
             Box {
-                Row { title: "剪贴板监听"; note: "自动发送新复制的内容进行题型判断"; Switch { checked <=> root.watch; } }
+                Row { title: "剪贴板监听"; modified: root.watch-modified; note: "自动发送新复制的内容进行题型判断"; Switch { checked <=> root.watch; } }
                 Rule {}
-                Row { title: "轮询间隔（毫秒）"; note: "最小 100 毫秒"; Field { enabled: root.watch; width: 164px; input-type: number; text <=> root.interval; } }
+                Row { title: "轮询间隔（毫秒）"; modified: root.interval-modified; note: "最小 100 毫秒"; Field { enabled: root.watch; width: 164px; input-type: number; text <=> root.interval; } }
             }
             Box {
-                Row { title: "截屏 OCR"; note: "按 Ctrl + Shift + V 将主屏截图发送至识别接口"; Switch { checked <=> root.ocr; } }
+                Row { title: "截屏 OCR"; modified: root.ocr-modified; note: "按 Ctrl + Shift + V 将主屏截图发送至识别接口"; Switch { checked <=> root.ocr; } }
                 Rule {}
-                Row { title: "OCR 地址"; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-endpoint; } }
+                Row { title: "OCR 地址"; modified: root.ocr-endpoint-modified; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-endpoint; } }
                 Rule {}
-                Row { title: "OCR 密钥"; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-key; input-type: password; placeholder-text: "留空则复用模型密钥"; } }
+                Row { title: "OCR 密钥"; modified: root.ocr-key-modified; Field { width: 356px; enabled: root.ocr; text <=> root.ocr-key; input-type: password; placeholder-text: "留空则复用模型密钥"; } }
             }
             Hint { text: "请确认接口可信，避免复制或截取包含敏感信息的内容。"; }
             Rectangle {}
@@ -473,14 +588,17 @@ export component SettingsWindow inherits Window {
         Rule {}
         Label {
             height: 32px;
-            color: root.failed ? #ff928d : root.message == "" ? #adb6c9 : #69ddb1;
+            color: root.failed ? #ff928d : root.message == "" || (root.can-revert && root.page != 5) ? #adb6c9 : #69ddb1;
             font-size: 13px;
             wrap: word-wrap;
-            text: root.message != "" ? root.message : root.page == 5 ? "更改日志级别不会影响其他未保存的设置。" : "修改重启后生效。关闭窗口会返回托盘。";
+            text: root.can-revert && root.page != 5 && !root.failed ? "撤销会把所有页面中带橙点的设置恢复到上次保存的值。"
+                : root.message != "" ? root.message : root.page == 5 ? "更改日志级别不会影响其他未保存的设置。" : "修改重启后生效。关闭窗口会返回托盘。";
         }
         if root.page != 5: HorizontalLayout {
             height: 34px; spacing: 10px;
-            Button { text: "撤销修改"; clicked => { root.revert(); } }
+            Button { text: "撤销修改"; enabled: root.can-revert; clicked => { root.revert(); } }
+            if root.can-revert: Rectangle { width: 7px; ChangeDot {} }
+            if root.can-revert: Label { text: root.edit-count + " 项未保存"; color: #ffcd92; font-size: 13px; }
             Rectangle {}
             Button { text: "保存"; clicked => { root.save(false); } }
             Button { text: "保存并重启"; primary: true; clicked => { root.save(true); } }

@@ -242,6 +242,17 @@ fn bind_logging(ui: &SettingsWindow, path: &Path, saved: Rc<RefCell<Config>>) {
 }
 
 fn fill(ui: &SettingsWindow, c: &Config) {
+    apply_saved_form(ui, c);
+    ui.set_revision(ui.get_revision().wrapping_add(1));
+    ui.set_models(Default::default());
+    ui.set_probe_status("".into());
+    ui.set_manual_id(false);
+    ui.set_probe_error(false);
+    ui.set_testing(false);
+}
+
+// 保存成功后同步实际写入的值（包括修剪后的字符串和未启用的数值项），保留模型探测结果。
+fn apply_saved_form(ui: &SettingsWindow, c: &Config) {
     ui.set_log_index(log_index(c));
     ui.set_endpoint(c.base_url.as_str().into());
     ui.set_api_key(c.api_key.as_str().into());
@@ -250,18 +261,13 @@ fn fill(ui: &SettingsWindow, c: &Config) {
     if !ui.get_custom() && c.base_url.is_empty() {
         ui.set_endpoint(DEEPSEEK_URL.into());
     }
-    ui.set_revision(ui.get_revision().wrapping_add(1));
-    ui.set_models(Default::default());
-    ui.set_probe_status("".into());
-    ui.set_manual_id(false);
-    ui.set_probe_error(false);
-    ui.set_testing(false);
     let languages = BUILTIN_LANGUAGES
         .map(String::from)
         .into_iter()
         .chain(c.custom_languages.clone())
         .collect::<Vec<_>>();
     ui.set_adding(false);
+    ui.set_new_language("".into());
     ui.set_languages(strings(&languages));
     ui.set_language_index(
         languages
@@ -284,6 +290,7 @@ fn fill(ui: &SettingsWindow, c: &Config) {
     ui.set_ocr(c.ocr_enabled);
     ui.set_ocr_endpoint(c.ocr_base_url.as_str().into());
     ui.set_ocr_key(c.ocr_api_key.as_str().into());
+    ui.invoke_remember_saved();
 }
 
 fn validate_url(address: &str, name: &str) -> Result<(), String> {
@@ -395,6 +402,29 @@ fn strings(items: &[String]) -> slint::ModelRc<slint::SharedString> {
     slint::ModelRc::new(slint::VecModel::from(rows))
 }
 
+fn apply_models(ui: &SettingsWindow, mut ids: Vec<String>, elapsed: u128, immediate: bool) {
+    let selected = ui.get_model();
+    let mut status = format!(
+        "连接成功  ·  {elapsed} ms  ·  已获取 {} 个模型，未验证调用权限",
+        ids.len()
+    );
+    if !ids.iter().any(|s| s == selected.as_str()) {
+        if immediate || ui.get_connection_edits() > 0 {
+            ui.set_model(ids[0].as_str().into());
+        } else {
+            // 进入页面或撤销会自动探测，不能因此改掉已保存的选择或让撤销按钮重新亮起。
+            status = if selected.is_empty() {
+                "已获取模型列表，请选择模型 ID。".into()
+            } else {
+                ids.insert(0, selected.to_string());
+                "接口未列出已保存的模型，已保留原选择。可从列表中选择其他模型。".into()
+            };
+        }
+    }
+    ui.set_models(strings(&ids));
+    ui.set_probe_status(status.into());
+}
+
 fn lookup(ui: &SettingsWindow, timer: &slint::Timer, immediate: bool) {
     timer.stop();
     let revision = ui.get_revision().wrapping_add(1);
@@ -409,48 +439,55 @@ fn lookup(ui: &SettingsWindow, timer: &slint::Timer, immediate: bool) {
     }
     ui.set_testing(true);
     let weak = ui.as_weak();
-    timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(if immediate {0} else {700}), move || {
-        let Some(ui) = weak.upgrade() else {return};
-        if revision != ui.get_revision() {return;}
-        let config = Config {
-            base_url: ui.get_endpoint().trim().to_owned(),
-            api_key: ui.get_api_key().trim().to_owned(),
-            ..Config::default()
-        };
-        if let Err(e) = validate_url(&config.base_url, "API 地址") {
-            ui.set_testing(false);
-            ui.set_probe_error(true);
-            ui.set_probe_status(e.into());
-            return;
-        }
-        let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            let result = QuestionClient::new(config).discover_models();
-            let elapsed = start.elapsed().as_millis();
-            if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
-                if revision != ui.get_revision() {return;}
+    timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_millis(if immediate { 0 } else { 700 }),
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if revision != ui.get_revision() {
+                return;
+            }
+            let config = Config {
+                base_url: ui.get_endpoint().trim().to_owned(),
+                api_key: ui.get_api_key().trim().to_owned(),
+                ..Config::default()
+            };
+            if let Err(e) = validate_url(&config.base_url, "API 地址") {
                 ui.set_testing(false);
-                match result {
-                    Ok(Some(ids)) => {
-                        let selected = ui.get_model();
-                        let chosen = ids.iter().find(|s| s.as_str() == selected.as_str()).unwrap_or(&ids[0]);
-                        ui.set_model(chosen.as_str().into());
-                        ui.set_models(strings(&ids));
-                        ui.set_probe_status(format!("连接成功  ·  {elapsed} ms  ·  已获取 {} 个模型，未验证调用权限", ids.len()).into());
+                ui.set_probe_error(true);
+                ui.set_probe_status(e.into());
+                return;
+            }
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let result = QuestionClient::new(config).discover_models();
+                let elapsed = start.elapsed().as_millis();
+                if let Err(e) = weak.upgrade_in_event_loop(move |ui| {
+                    if revision != ui.get_revision() {
+                        return;
                     }
-                    Ok(None) => {
-                        ui.set_manual_id(true);
-                        ui.set_probe_status("网关不支持 /models，请手动输入模型 ID。密钥和模型权限尚未验证。".into());
+                    ui.set_testing(false);
+                    match result {
+                        Ok(Some(ids)) => apply_models(&ui, ids, elapsed, immediate),
+                        Ok(None) => {
+                            ui.set_manual_id(true);
+                            ui.set_probe_status(
+                                "网关不支持 /models，请手动输入模型 ID。密钥和模型权限尚未验证。"
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_probe_error(true);
+                            ui.set_probe_status(e.into());
+                        }
                     }
-                    Err(e) => {
-                        ui.set_probe_error(true);
-                        ui.set_probe_status(e.into());
-                    }
+                }) {
+                    log::warn!("Failed to deliver connection test result: {e}");
                 }
-            }) { log::warn!("Failed to deliver connection test result: {e}"); }
-        });
-    });
+            });
+        },
+    );
 }
 
 fn create_window(
@@ -466,6 +503,7 @@ fn create_window(
         .select()?;
     let ui = SettingsWindow::new()?;
     ui.set_deepseek_url(DEEPSEEK_URL.into());
+    ui.on_same_languages(|current, saved| current.iter().eq(saved.iter()));
     let config = &shared.config;
     fill(&ui, config);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -517,7 +555,7 @@ fn create_window(
         };
         ui.set_languages(strings(&list));
         ui.set_language_index(index as i32);
-        message(&ui, false, "语言选择已更新，保存并重启后生效");
+        message(&ui, false, "");
     });
     let saved = Rc::new(RefCell::new(config.clone()));
     bind_logging(&ui, path, saved.clone());
@@ -533,6 +571,7 @@ fn create_window(
         match result {
             Err(e) => message(&ui, true, &e),
             Ok(next) => {
+                apply_saved_form(&ui, &next);
                 *previous.borrow_mut() = next;
                 message(&ui, false, "配置已保存，重启后生效");
                 if restart && worker.send(WorkerTask::Restart).is_err() {
@@ -598,6 +637,78 @@ mod tests {
         assert_eq!(format_size(u64::MAX), "16.0 EiB");
     }
 
+    fn snapshot(ui: &SettingsWindow, page: i32) {
+        let Some(out) = std::env::var_os("FUCKRANK_TEST_SNAPSHOTS") else {
+            return;
+        };
+        let snap = ui.window().take_snapshot().unwrap();
+        let file =
+            std::fs::File::create(Path::new(&out).join(format!("panel-{page}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(file, snap.width(), snap.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(snap.as_bytes())
+            .unwrap();
+    }
+
+    fn click(ui: &SettingsWindow, x: f32, y: f32) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    fn check_form_changes(ui: &SettingsWindow) {
+        assert!(!ui.get_can_revert());
+        // 未修改时实际点击灰色按钮不会触发还原。
+        ui.set_page(2);
+        click(ui, 240., 540.);
+        assert_eq!(ui.get_message(), "");
+        apply_models(ui, vec!["other-model".into()], 10, false);
+        assert!(!ui.get_can_revert());
+        assert_eq!(ui.get_model(), "gpt-4.1-mini");
+        ui.set_adding(true);
+        ui.set_new_language("Rust".into());
+        assert_eq!(ui.get_output_edits(), 1);
+        ui.invoke_edit_language(true);
+        ui.set_language_index(1);
+        assert_eq!(ui.get_output_edits(), 1); // 选回 C++ 后，新增的语言仍未保存
+        ui.set_language_index(3);
+        ui.invoke_edit_language(false);
+        assert!(!ui.get_can_revert());
+        ui.set_watch(false);
+        ui.set_ocr_key("test-value".into());
+        ui.set_optimized(false);
+        ui.set_delay("180".into());
+        ui.set_api_key("".into());
+        assert_eq!(ui.get_watch_edits(), 2);
+        assert_eq!(ui.get_output_edits(), 1);
+        assert_eq!(ui.get_timing_edits(), 1);
+        assert_eq!(ui.get_connection_edits(), 1);
+        assert_eq!(ui.get_edit_count(), 5);
+        snapshot(ui, 7);
+        ui.set_page(3);
+        snapshot(ui, 8);
+        ui.set_page(4);
+        snapshot(ui, 9);
+        click(ui, 240., 540.);
+        assert!(!ui.get_can_revert());
+        assert_eq!(ui.get_edit_count(), 0);
+        assert!(ui.get_watch());
+        assert!(ui.get_optimized());
+        assert!(ui.get_ocr_key().is_empty());
+        assert_eq!(ui.get_delay(), "300");
+        ui.set_delay("".into());
+        assert!(ui.get_can_revert());
+        ui.set_delay("300".into());
+        assert!(!ui.get_can_revert());
+    }
+
     #[test]
     #[ignore = "需要 Windows 桌面；仅使用临时配置与本机模拟接口"]
     fn panel_smoke() {
@@ -653,7 +764,7 @@ mod tests {
             ui.invoke_refresh_log();
             assert!(ui.get_has_log());
             assert_eq!(ui.get_log_size(), "1.5 KiB");
-            if let Some(out) = std::env::var_os("FUCKRANK_TEST_SNAPSHOTS") {
+            if std::env::var_os("FUCKRANK_TEST_SNAPSHOTS").is_some() {
                 for page in 0..7 {
                     ui.set_automatic(page == 5);
                     ui.set_page(match page {
@@ -661,19 +772,10 @@ mod tests {
                         6 => 5,
                         _ => page,
                     });
-                    let snap = ui.window().take_snapshot().unwrap();
-                    let file =
-                        std::fs::File::create(Path::new(&out).join(format!("panel-{page}.png")))
-                            .unwrap();
-                    let mut encoder = png::Encoder::new(file, snap.width(), snap.height());
-                    encoder.set_color(png::ColorType::Rgba);
-                    encoder
-                        .write_header()
-                        .unwrap()
-                        .write_image_data(snap.as_bytes())
-                        .unwrap();
+                    snapshot(&ui, page);
                 }
             }
+            check_form_changes(&ui);
             ui.set_page(5);
             ui.invoke_clear_log();
             assert!(!ui.get_failed());
@@ -682,6 +784,7 @@ mod tests {
             assert_eq!(ui.get_log_index(), 0);
             ui.set_api_key("".into());
             ui.invoke_change_log_level(1);
+            assert_eq!(ui.get_edit_count(), 1);
             let after = Config::load(&config_file);
             assert_eq!(after.log_level, "warn");
             assert_eq!(after.api_key, cfg.api_key);
@@ -713,12 +816,21 @@ mod tests {
             ui.set_chance("NaN".into());
             ui.invoke_save(false);
             assert!(ui.get_failed());
+            assert_eq!(ui.get_edit_count(), 2);
             ui.invoke_revert();
             assert_eq!(ui.get_language(), "C++");
             ui.set_new_language("Rust".into());
             ui.invoke_edit_language(true);
+            ui.set_delay("0150".into());
             ui.invoke_save(false);
             assert!(!ui.get_failed());
+            assert!(!ui.get_can_revert());
+            assert_eq!(ui.get_delay(), "150");
+            ui.set_delay("300".into());
+            assert_eq!(ui.get_edit_count(), 1);
+            ui.invoke_revert();
+            assert_eq!(ui.get_delay(), "150");
+            assert!(!ui.get_can_revert());
             ui.invoke_toggle_pause();
             ui.set_page(1);
             done.send(()).unwrap();
