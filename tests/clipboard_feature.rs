@@ -65,6 +65,7 @@ fn config() -> Config {
         answer_language: "C++".to_string(),
         custom_languages: vec![],
         typing_mode: "manual".to_string(),
+        log_level: "error".to_string(),
         clipboard_watch_enabled: true,
         clipboard_watch_interval_ms: 100,
         ocr_enabled: false,

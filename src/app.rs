@@ -51,12 +51,13 @@ pub fn run() -> Result<(), String> {
 
     // 快捷方式、资源管理器和命令行可能使用不同的工作目录。
     let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件: {e}"))?;
-    crate::logging::init(&exe.with_file_name("runtime.log"))?;
-    log::info!("fuckRank {} 启动中", env!("CARGO_PKG_VERSION"));
-    crate::screenshot::enable_dpi_awareness();
+    crate::logging::init(&exe.with_file_name(crate::logging::FILE_NAME))?;
     let path = exe.with_file_name("config.json");
     let config = Config::load(&path);
     crate::logging::set_secrets(&config)?;
+    crate::logging::set_level(&config.log_level);
+    log::info!("Starting fuckRank {}", env!("CARGO_PKG_VERSION"));
+    crate::screenshot::enable_dpi_awareness();
     let sm = Arc::new(StateMachine::new());
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
     let (worker_tx, worker_rx) = unbounded::<WorkerTask>();

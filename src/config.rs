@@ -36,6 +36,9 @@ fn custom_languages(v: &Value) -> Vec<String> {
     result
 }
 
+pub const LOG_LEVELS: [&str; 6] = ["error", "warn", "info", "debug", "trace", "off"];
+pub const DEFAULT_LOG_LEVEL: &str = LOG_LEVELS[0];
+
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 #[derive(Clone, PartialEq, serde::Serialize)]
@@ -56,6 +59,7 @@ pub struct Config {
     pub answer_language: String,
     pub custom_languages: Vec<String>,
     pub typing_mode: String,
+    pub log_level: String,
     /// 新增：是否启用剪贴板定时监听。
     pub clipboard_watch_enabled: bool,
     /// 新增：剪贴板监听轮询间隔（毫秒）。
@@ -96,6 +100,7 @@ impl std::fmt::Debug for Config {
             .field("answer_language", &self.answer_language)
             .field("custom_languages", &self.custom_languages)
             .field("typing_mode", &self.typing_mode)
+            .field("log_level", &self.log_level)
             .field("clipboard_watch_enabled", &self.clipboard_watch_enabled)
             .field(
                 "clipboard_watch_interval_ms",
@@ -126,6 +131,7 @@ impl Default for Config {
             answer_language: "C++".to_string(),
             custom_languages: vec![],
             typing_mode: "manual".to_string(),
+            log_level: DEFAULT_LOG_LEVEL.into(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
             ocr_enabled: true,
@@ -176,6 +182,7 @@ impl Config {
             "answer_language": "C++",
             "custom_languages": [],
             "typing_mode": "manual",
+            "log_level": DEFAULT_LOG_LEVEL,
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
             "ocr_enabled": true,
@@ -238,6 +245,7 @@ impl Config {
             for key in [
                 "answer_language",
                 "custom_languages",
+                "log_level",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
                 "ocr_enabled",
@@ -341,6 +349,12 @@ impl Config {
                 get_str(v, "typing_mode", &d.typing_mode),
                 &["manual", "auto"],
                 &d.typing_mode,
+            ),
+            log_level: normalize_enum(
+                "log_level",
+                get_str(v, "log_level", &d.log_level),
+                &LOG_LEVELS,
+                &d.log_level,
             ),
             clipboard_watch_enabled: get_bool(
                 v,
@@ -530,6 +544,22 @@ mod tests {
     }
 
     #[test]
+    fn log_level_defaults_to_errors_and_accepts_known_levels() {
+        assert_eq!(Config::default().log_level, "error");
+        for level in LOG_LEVELS {
+            let input = json!({"log_level": format!(" {} ", level.to_uppercase())});
+            assert_eq!(Config::from_value(&input).log_level, level);
+        }
+        for input in [
+            json!({}),
+            json!({"log_level":"verbose"}),
+            json!({"log_level":123}),
+        ] {
+            assert_eq!(Config::from_value(&input).log_level, "error");
+        }
+    }
+
+    #[test]
     fn empty_file_creates_template_with_all_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -543,6 +573,7 @@ mod tests {
             "base_url",
             "model",
             "typing_mode",
+            "log_level",
             "typing_delay_ms",
             "typing_jitter",
             "typing_jitter_range_ms",
@@ -633,6 +664,8 @@ mod tests {
             data.get("clipboard_watch_process_existing").is_none(),
             "启动时处理现有内容已废弃，旧字段应被移除"
         );
+        assert_eq!(data["log_level"], "error");
+        assert_eq!(cfg.log_level, "error");
         assert_eq!(data["clipboard_watch_enabled"], true);
         assert_eq!(data["clipboard_watch_interval_ms"], 1500);
         assert!(cfg.clipboard_watch_enabled);

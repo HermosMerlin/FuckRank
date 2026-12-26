@@ -24,6 +24,7 @@ pub(super) fn config() -> Config {
         answer_language: "C++".to_string(),
         custom_languages: vec![],
         typing_mode: "manual".to_string(),
+        log_level: "error".to_string(),
         clipboard_watch_enabled: false,
         clipboard_watch_interval_ms: 1500,
         ocr_enabled: true,
