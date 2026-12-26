@@ -67,7 +67,12 @@ pub fn restore_layout(saved: SavedLayout) {
     }
     unsafe {
         let hwnd = HWND(saved.hwnd as *mut _);
-        if let Err(e) = PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(saved.hkl)) {
+        if let Err(e) = PostMessageW(
+            hwnd,
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(saved.hkl),
+        ) {
             log::warn!("恢复原键盘布局失败: {e}");
         }
     }

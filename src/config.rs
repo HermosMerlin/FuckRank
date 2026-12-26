@@ -251,12 +251,8 @@ impl Config {
             model: get_str(v, "model", &d.model).trim().to_string(),
             typing_delay_ms: get_u64(v, "typing_delay_ms", d.typing_delay_ms).min(5000),
             typing_jitter: get_bool(v, "typing_jitter", d.typing_jitter),
-            typing_jitter_range_ms: get_u64(
-                v,
-                "typing_jitter_range_ms",
-                d.typing_jitter_range_ms,
-            )
-            .min(5000),
+            typing_jitter_range_ms: get_u64(v, "typing_jitter_range_ms", d.typing_jitter_range_ms)
+                .min(5000),
             long_pause_enabled: get_bool(v, "long_pause_enabled", d.long_pause_enabled),
             long_pause_chance,
             long_pause_min_ms,
@@ -296,9 +292,7 @@ impl Config {
             ocr_base_url: get_str(v, "ocr_base_url", &d.ocr_base_url)
                 .trim()
                 .to_string(),
-            ocr_api_key: get_str(v, "ocr_api_key", &d.ocr_api_key)
-                .trim()
-                .to_string(),
+            ocr_api_key: get_str(v, "ocr_api_key", &d.ocr_api_key).trim().to_string(),
         }
     }
 
