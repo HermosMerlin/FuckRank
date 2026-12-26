@@ -1,6 +1,7 @@
 //! Slint 设置窗口按需创建。窗口线程独占界面对象，其他线程只投递事件。
 
-use crate::config::{Config, BUILTIN_LANGUAGES, DEEPSEEK_URL};
+use crate::config::{Config, BUILTIN_LANGUAGES, DEEPSEEK_URL, LOG_LEVELS};
+use crate::logging;
 use crate::question_client::QuestionClient;
 use crate::state::{State, PANEL, PAUSED};
 use crate::tasks::{TrayCmd, WorkerTask};
@@ -66,6 +67,10 @@ impl Panel {
                     sm.set_guard(PANEL, false);
                     log::error!("Failed to show settings");
                     return;
+                }
+                ui.set_panel_open(true);
+                if ui.get_page() == 5 {
+                    ui.invoke_refresh_log();
                 }
                 ui.window().with_winit_window(|w| {
                     w.set_minimized(false);
@@ -146,9 +151,11 @@ impl Panel {
 
 fn open_files(path: &Path, log: bool) -> Result<(), String> {
     let result = if log {
-        Command::new("notepad.exe")
-            .arg(path.with_file_name("runtime.log"))
-            .spawn()
+        let file = path.with_file_name(logging::FILE_NAME);
+        if logging::size(&file).map_err(|e| format!("无法读取日志文件：{e}"))? == 0 {
+            return Err("暂无日志记录".into());
+        }
+        Command::new("notepad.exe").arg(file).spawn()
     } else {
         Command::new("explorer.exe")
             .arg(path.parent().ok_or("无法定位程序目录")?)
@@ -162,7 +169,81 @@ fn message(ui: &SettingsWindow, failed: bool, text: &str) {
     ui.set_message(text.into());
 }
 
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let index = bytes.ilog2() / 10;
+    let value = bytes as f64 / (1_u64 << (index * 10)) as f64;
+    format!("{value:.1} {}", units[index as usize])
+}
+
+fn log_index(c: &Config) -> i32 {
+    LOG_LEVELS
+        .iter()
+        .position(|level| *level == c.log_level)
+        .unwrap_or(0) as i32
+}
+
+fn bind_logging(ui: &SettingsWindow, path: &Path, saved: Rc<RefCell<Config>>) {
+    let weak = ui.as_weak();
+    let config_file = path.to_owned();
+    ui.on_change_log_level(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut previous = saved.borrow_mut();
+        let Some(&level) = LOG_LEVELS.get(index as usize) else {
+            ui.set_log_index(log_index(&previous));
+            return;
+        };
+        // 日志独立保存，不提交其他页面未确认的编辑，也不要求已完成模型配置。
+        let mut next = previous.clone();
+        next.log_level = level.into();
+        if let Err(e) = next.save_changes(&config_file, &previous) {
+            ui.set_log_index(log_index(&previous));
+            message(&ui, true, &e);
+            return;
+        }
+        *previous = next;
+        logging::set_level(level);
+        ui.set_log_index(index);
+        message(&ui, false, "日志级别已保存并生效");
+    });
+
+    let weak = ui.as_weak();
+    let log_file = path.with_file_name(logging::FILE_NAME);
+    ui.on_refresh_log(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        match logging::size(&log_file) {
+            Ok(bytes) => {
+                ui.set_log_size(format_size(bytes).into());
+                ui.set_has_log(bytes > 0);
+                let error = logging::write_error()
+                    .map(|kind| format!("上次写入日志失败：{}", std::io::Error::from(kind)))
+                    .unwrap_or_default();
+                ui.set_log_error(error.into());
+            }
+            Err(e) => {
+                ui.set_log_size("无法读取".into());
+                ui.set_has_log(false);
+                ui.set_log_error(format!("无法读取日志文件：{e}").into());
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    let log_file = path.with_file_name(logging::FILE_NAME);
+    ui.on_clear_log(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        match logging::clear(&log_file) {
+            Ok(()) => message(&ui, false, "日志已清空"),
+            Err(e) => message(&ui, true, &format!("清空日志失败：{e}")),
+        }
+        ui.invoke_refresh_log();
+    });
+}
+
 fn fill(ui: &SettingsWindow, c: &Config) {
+    ui.set_log_index(log_index(c));
     ui.set_endpoint(c.base_url.as_str().into());
     ui.set_api_key(c.api_key.as_str().into());
     ui.set_model(c.model.as_str().into());
@@ -440,6 +521,7 @@ fn create_window(
         message(&ui, false, "语言选择已更新，保存并重启后生效");
     });
     let saved = Rc::new(RefCell::new(config.clone()));
+    bind_logging(&ui, path, saved.clone());
     let weak = ui.as_weak();
     let previous = saved.clone();
     let file = path.to_owned();
@@ -496,17 +578,31 @@ fn create_window(
         }
     });
     let sm = shared.sm.clone();
+    let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_panel_open(false);
+        }
         sm.set_guard(PANEL, false);
         CloseRequestResponse::HideWindow
     });
     ui.show()?;
+    ui.set_panel_open(true);
     Ok(ui)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_size_uses_binary_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_size(u64::MAX), "16.0 EiB");
+    }
 
     #[test]
     #[ignore = "需要 Windows 桌面；仅使用临时配置与本机模拟接口"]
@@ -550,13 +646,27 @@ mod tests {
         panel.open(None).unwrap();
         panel.update(State::Ready);
         let weak = panel.window.clone().unwrap();
+        let log_file = dir.path().join(logging::FILE_NAME);
+        let config_file = path.clone();
         let (done, result) = bounded(1);
         weak.upgrade_in_event_loop(move |ui| {
             assert_eq!(read_form(&ui, Config::default()).unwrap(), cfg);
+            ui.invoke_refresh_log();
+            assert_eq!(ui.get_log_size(), "0 B");
+            assert!(!ui.get_has_log());
+            assert!(!log_file.exists());
+            std::fs::write(&log_file, vec![b'x'; 1536]).unwrap();
+            ui.invoke_refresh_log();
+            assert!(ui.get_has_log());
+            assert_eq!(ui.get_log_size(), "1.5 KiB");
             if let Some(out) = std::env::var_os("FUCKRANK_TEST_SNAPSHOTS") {
-                for page in 0..6 {
+                for page in 0..7 {
                     ui.set_automatic(page == 5);
-                    ui.set_page(if page == 5 { 2 } else { page });
+                    ui.set_page(match page {
+                        5 => 2,
+                        6 => 5,
+                        _ => page,
+                    });
                     let snap = ui.window().take_snapshot().unwrap();
                     let file =
                         std::fs::File::create(Path::new(&out).join(format!("panel-{page}.png")))
@@ -570,7 +680,32 @@ mod tests {
                         .unwrap();
                 }
             }
+            ui.set_page(5);
+            ui.invoke_clear_log();
+            assert!(!ui.get_failed());
+            assert_eq!(ui.get_log_size(), "0 B");
+            assert_eq!(std::fs::metadata(&log_file).unwrap().len(), 0);
+            assert_eq!(ui.get_log_index(), 0);
+            ui.set_api_key("".into());
+            ui.invoke_change_log_level(1);
+            let after = Config::load(&config_file);
+            assert_eq!(after.log_level, "warn");
+            assert_eq!(after.api_key, cfg.api_key);
+            assert_eq!(log::max_level(), log::LevelFilter::Warn);
+            // 模拟外部修改。保存失败必须同时保留磁盘、下拉框和正在使用的级别。
+            let mut external = after.clone();
+            external.log_level = "off".into();
+            external.save_changes(&config_file, &after).unwrap();
+            ui.set_log_index(2);
+            ui.invoke_change_log_level(2);
+            assert!(ui.get_failed());
+            assert_eq!(ui.get_log_index(), 1);
+            assert_eq!(log::max_level(), log::LevelFilter::Warn);
+            assert_eq!(Config::load(&config_file).log_level, "off");
+            after.save_changes(&config_file, &external).unwrap();
             ui.invoke_revert();
+            assert_eq!(ui.get_log_index(), 1);
+            ui.set_page(2);
             ui.set_automatic(true);
             assert_eq!(
                 read_form(&ui, Config::default()).unwrap().typing_mode,
@@ -597,6 +732,7 @@ mod tests {
         .unwrap();
         result.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(Config::load(&path).answer_language, "Rust");
+        assert_eq!(Config::load(&path).log_level, "warn");
         assert!(matches!(commands.try_recv(), Ok(TrayCmd::TogglePause)));
         let (tx, rx) = bounded(1);
         for _ in 0..60 {

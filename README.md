@@ -18,7 +18,7 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 在 [GitHub Releases](https://github.com/HermosMerlin/FuckRank/releases) 下载 Windows x64 便携版 `fuckRank.exe`。同名的 `.sha256` 文件用于核对下载完整性，运行时无需保留。
 
 1. 将 `fuckRank.exe` 放在 Windows 10/11 上可写的文件夹里，双击即可启动。发布版不弹控制台，无需安装 Rust 或运行脚本。
-2. 首次运行会在 EXE 旁生成 `config.json` 和 `runtime.log`。缺少连接信息时会自动打开“模型连接”。填写 API 地址、密钥和模型名称，按需检查监听与识别选项，点击“保存并重启”。
+2. 首次运行会在 EXE 旁生成 `config.json`。缺少连接信息时会自动打开“模型连接”。填写 API 地址、密钥和模型名称，按需检查监听与识别选项，点击“保存并重启”。
 3. 更新版本时先从托盘退出，再替换 EXE。分发给他人时只发送 EXE，配置中可能包含两组明文密钥，日志也请留在本机。
 
 **从旧版升级**：在仓库根目录运行 `build.bat`，然后双击根目录的 `fuckRank.exe`，即可沿用原配置和日志。原来指向 VBS 的快捷方式请改为直接指向这个 EXE。
@@ -30,7 +30,8 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 - **模型连接**默认使用 DeepSeek，也可以选择自定义 OpenAI 兼容地址。输入密钥后自动获取模型列表，也可点击“刷新并测试”。切换服务商或更改地址时清空输入框中的密钥。只有自定义接口返回 404 或 405 时才允许手填模型 ID，此时无法确认密钥和模型权限。
 - **输出设置**可选择语言、输入方式、缩进和括号处理。选择“按键替换输入”时，普通 A–Z 按键会被拦截，原字母不进入编辑器，每次输出一个答案字符。选择“全自动输入”时，答案就绪 2 秒后自动逐字输入完整代码，可调整输入间隔、抖动、停顿概率和时长。
 - **监听与识别**可分别开关剪贴板自动判题和主屏 OCR。开启监听会将新复制的内容发给模型，OCR 热键会发送主屏截图。请按需开启。面板打开或手动暂停期间复制的内容不会在恢复时自动补发。
-- “保存”只写入磁盘，“保存并重启”会重新启动程序并应用配置。“撤销修改”返回上次保存的值。配置文件损坏或已在外部修改时，面板会阻止覆盖。
+- **日志设置**显示 `runtime.log` 的大小，可一键清空或用记事本打开。选择日志级别会单独保存并立即生效，无需重启，不会保存其他页面的修改。
+- 其他页面的“保存”只写入磁盘，“保存并重启”会重新启动程序并应用配置。“撤销修改”返回上次保存的值。配置文件损坏或已在外部修改时，面板会阻止覆盖。
 
 ## 从源码构建
 
@@ -54,7 +55,7 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 
 ## 配置
 
-程序只读取 **EXE 所在目录** 的 `config.json`，与启动时的工作目录无关。直接运行 `target\release\fuckRank.exe` 时会使用 `target\release` 里的配置。文件不存在或为空白时会自动生成模板，配置修改后重启生效。若配置文件读取失败或 JSON 损坏，程序会保留原文件、记录错误日志并回退默认配置。`config.json` 已加入 `.gitignore`，不要提交。
+程序只读取 **EXE 所在目录** 的 `config.json`，与启动时的工作目录无关。直接运行 `target\release\fuckRank.exe` 时会使用 `target\release` 里的配置。文件不存在或为空白时会自动生成模板，手动修改配置文件后重启生效。若配置文件读取失败或 JSON 损坏，程序会保留原文件、记录错误日志并回退默认配置。`config.json` 已加入 `.gitignore`，不要提交。
 
 ```json
 {
@@ -63,6 +64,7 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
   "model": "gpt-4o-mini",
   "answer_language": "C++",
   "typing_mode": "manual",
+  "log_level": "error",
   "clipboard_watch_enabled": true
 }
 ```
@@ -74,6 +76,7 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 | `model` | `""` | 模型名 |
 | `custom_languages` | `[]` | 自定义语言列表。内置 C、C++、Python 始终保留，添加或删除后保存生效 |
 | `answer_language` | `"C++"` | 生成代码使用的语言；与题目要求冲突时以此为准 |
+| `log_level` | `"error"` | 最低日志级别，可选 `error`、`warn`、`info`、`debug`、`trace`，选 `off` 关闭写入 |
 | `typing_mode` | `"manual"` | 代码题用 `manual` 拦截 A–Z 并替换为答案字符，`auto` 无需按键、全自动输出。填空题始终等你按 `F` |
 | `typing_delay_ms` | `300` | 字符之间的基础延迟 |
 | `typing_jitter` | `true` | 是否启用随机抖动 |
@@ -92,7 +95,9 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 
 ## 使用
 
-程序将日志追加到 EXE 旁的 `runtime.log`，调试版还会输出到控制台。可在 EXE 所在目录用 PowerShell 运行 `Get-Content .\runtime.log -Encoding UTF8 -Tail 30 -Wait` 查看实时日志。日志打不开或托盘初始化失败时会弹窗提示并退出。
+默认只记录错误。首次出现符合所选级别的事件时，程序才会在 EXE 旁创建 `runtime.log`，以英文逐行追加。选择 `warn` 会同时记录警告和错误，选择 `trace` 会记录所有级别。首次配置未完成属于警告。后台探活连续遇到同一故障时只记一次错误，后续重试详情可在 `debug` 级别查看。
+
+日志不自动轮转或清理。升级会保留旧记录，点击“清空日志”会立即清除全部历史记录，之后仍可继续写入。可用记事本打开文件，或在程序目录用 PowerShell 运行 `Get-Content .\runtime.log -Encoding UTF8 -Tail 30 -Wait` 查看新记录。
 
 程序只允许一个实例运行。重复启动会通知已有实例唤起面板，第二个进程随后退出。
 
@@ -238,7 +243,7 @@ tests/
 
 ### 暂缓 / 远期（按需再评估）
 
-- 多选题支持、多模型/多供应商分级路由与 Failover、剪贴板截图/OCR 多模态输入、题面+模板代码函数补全上下文、`--doctor` 自检命令与日志自动轮转。
+- 多选题支持、多模型/多供应商分级路由与 Failover、剪贴板截图/OCR 多模态输入、题面+模板代码函数补全上下文、`--doctor` 自检命令。
 
 ## License
 

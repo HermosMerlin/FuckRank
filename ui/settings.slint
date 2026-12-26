@@ -143,6 +143,19 @@ export component SettingsWindow inherits Window {
     in property <bool> running-ocr;
     in property <bool> paused;
     in-out property <int> page;
+    in-out property <int> log-index;
+    in property <string> log-size;
+    in property <bool> has-log;
+    in property <string> log-error;
+    in property <bool> panel-open;
+    callback change-log-level(int);
+    callback refresh-log();
+    callback clear-log();
+    Timer {
+        interval: 1s;
+        running: root.panel-open && root.page == 5;
+        triggered => { root.refresh-log(); }
+    }
     in-out property <string> endpoint;
     in-out property <string> api-key;
     in-out property <string> model;
@@ -159,7 +172,14 @@ export component SettingsWindow inherits Window {
         root.model = "";
         root.lookup(false);
     }
+    private property <bool> was-log-page;
     changed page => {
+        if root.page == 5 || root.was-log-page {
+            root.message = "";
+            root.failed = false;
+        }
+        root.was-log-page = root.page == 5;
+        if root.page == 5 { root.refresh-log(); }
         if root.page == 1 && !root.testing && root.models.length == 0 && root.api-key != "" {
             root.lookup(false);
         }
@@ -215,7 +235,7 @@ export component SettingsWindow inherits Window {
             NavItem { title: "输出设置"; glyph: @image-url("icons/keyboard.svg"); active: root.page == 2 || root.page == 4; clicked => { root.page = 2; } }
             NavItem { title: "监听与识别"; glyph: @image-url("icons/tune.svg"); active: root.page == 3; clicked => { root.page = 3; } }
             Rectangle {}
-            NavItem { title: "运行日志"; glyph: @image-url("icons/log.svg"); clicked => { root.open-files(true); } }
+            NavItem { title: "日志设置"; glyph: @image-url("icons/log.svg"); active: root.page == 5; clicked => { root.page = 5; } }
             NavItem { title: "程序目录"; glyph: @image-url("icons/folder.svg"); clicked => { root.open-files(false); } }
             Rectangle { height: 7px; }
             Hint { text: "v" + root.version + "  ·  Made with Slint"; font-size: 11px; horizontal-alignment: center; }
@@ -231,7 +251,7 @@ export component SettingsWindow inherits Window {
             height: 40px;
             Label {
                 font-size: 23px; font-weight: 700;
-                text: root.page == 0 ? "概览" : root.page == 1 ? "模型连接" : root.page == 2 ? "输出设置" : root.page == 3 ? "监听与识别" : "输入节奏";
+                text: root.page == 0 ? "概览" : root.page == 1 ? "模型连接" : root.page == 2 ? "输出设置" : root.page == 3 ? "监听与识别" : root.page == 4 ? "输入节奏" : "日志设置";
             }
             Hint { text: "面板打开时暂停接题，仍可强制重置"; horizontal-alignment: right; }
         }
@@ -385,6 +405,54 @@ export component SettingsWindow inherits Window {
             }
             Rectangle {}
         }
+        if root.page == 5: VerticalLayout {
+            spacing: 14px;
+            Box {
+                Row {
+                    title: "日志级别";
+                    note: "选择后自动保存，立即生效";
+                    Rectangle { width: 242px; ComboBox {
+                        width: parent.width; height: 34px;
+                        model: ["ERROR · 仅错误（默认）", "WARN · 警告及以上", "INFO · 信息及以上", "DEBUG · 调试及以上", "TRACE · 全部记录", "OFF · 关闭日志"];
+                        current-index <=> root.log-index;
+                        selected(_) => { root.change-log-level(self.current-index); }
+                    } }
+                }
+                Rule {}
+                Row {
+                    title: "记录范围";
+                    note: root.log-index == 0 ? "仅在出错时追加记录。正常启动和运行不写日志。"
+                        : root.log-index == 1 ? "记录错误和警告，包括可以自动恢复的问题。"
+                        : root.log-index == 2 ? "记录启动、识别和输出等运行信息，以及警告和错误。"
+                        : root.log-index == 3 ? "在 INFO 基础上记录状态切换、重试和剪贴板标记。"
+                        : root.log-index == 4 ? "在 DEBUG 基础上记录输入处理动作。仅建议临时排查问题时使用。"
+                        : "停止写入新日志，保留已有记录。";
+                }
+            }
+            Box {
+                Row {
+                    title: "runtime.log";
+                    note: "与程序保存在同一目录";
+                    Label { text: root.log-size; horizontal-alignment: right; font-size: 18px; font-weight: 600; }
+                }
+                Rule {}
+                Row {
+                    title: "文件操作";
+                    note: "清空后无法恢复";
+                    Rectangle { width: 140px; Button {
+                        width: parent.width; height: 34px; enabled: root.has-log;
+                        text: "用记事本打开"; clicked => { root.open-files(true); }
+                    } }
+                    Rectangle { width: 104px; Button {
+                        width: parent.width; height: 34px; enabled: root.has-log;
+                        text: "清空日志"; clicked => { root.clear-log(); }
+                    } }
+                }
+            }
+            Hint { text: "日志以英文追加到同一个文件，不自动清理。"; }
+            if root.log-error != "": Label { text: root.log-error; color: #ff928d; wrap: word-wrap; }
+            Rectangle {}
+        }
         if root.page == 3: VerticalLayout {
             spacing: 12px;
             Box {
@@ -408,9 +476,9 @@ export component SettingsWindow inherits Window {
             color: root.failed ? #ff928d : root.message == "" ? #adb6c9 : #69ddb1;
             font-size: 13px;
             wrap: word-wrap;
-            text: root.message == "" ? "修改重启后生效。关闭窗口会返回托盘。" : root.message;
+            text: root.message != "" ? root.message : root.page == 5 ? "更改日志级别不会影响其他未保存的设置。" : "修改重启后生效。关闭窗口会返回托盘。";
         }
-        HorizontalLayout {
+        if root.page != 5: HorizontalLayout {
             height: 34px; spacing: 10px;
             Button { text: "撤销修改"; clicked => { root.revert(); } }
             Rectangle {}
