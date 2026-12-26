@@ -21,7 +21,7 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 2. 首次运行会在 EXE 旁生成 `config.json`。缺少连接信息时会自动打开“模型连接”。填写 API 地址、密钥和模型名称，按需检查监听与识别选项，点击“保存并重启”。
 3. 更新版本时先从托盘退出，再替换 EXE。分发给他人时只发送 EXE，配置中可能包含两组明文密钥，日志也请留在本机。
 
-**从旧版升级**：在仓库根目录运行 `build.bat`，然后双击根目录的 `fuckRank.exe`，即可沿用原配置和日志。原来指向 VBS 的快捷方式请改为直接指向这个 EXE。
+**从旧版升级**：将新版 `fuckRank.exe` 放在原有 `config.json` 所在目录，双击启动，即可沿用原配置和日志。原来指向 VBS 的快捷方式请改为直接指向这个 EXE。
 
 ## 控制面板
 
@@ -42,9 +42,7 @@ fuckRank 是一款 Windows 托盘工具。它把剪贴板里的题目发给兼�
 cargo build --release
 ```
 
-也可以直接运行 `build.bat`。如果 `cargo` 不在 `PATH`，它会到 `%USERPROFILE%\.rustup\toolchains\*\bin` 下查找。
-
-Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Cargo 包版本信息。`build.bat` 会额外把 EXE 复制到仓库根目录，不复制配置或日志。`run.bat` 会执行构建并启动根目录版本。
+Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Cargo 包版本信息。双击该文件即可启动。
 
 ## 发布便携版
 
