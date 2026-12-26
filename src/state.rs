@@ -92,6 +92,15 @@ impl StateMachine {
         self.resume_sequence.load(Ordering::Acquire)
     }
 
+    // 在允许接题前记下序号，避免把恢复后新复制的第一道题当成旧内容。
+    fn mark_clipboard_baseline(&self) {
+        #[cfg(windows)]
+        self.resume_sequence.store(
+            unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() },
+            Ordering::Release,
+        );
+    }
+
     /// 与请求、打字的开始互斥，避免面板抢走正在输出的焦点。
     pub(crate) fn set_guard(&self, flag: u64, enabled: bool) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -101,13 +110,8 @@ impl StateMachine {
         let old = self.input_guard();
         let new = if enabled { old | flag } else { old & !flag };
         if old != new {
-            #[cfg(windows)]
             if new & (PANEL | PAUSED) == 0 {
-                // 在允许接题前记下序号，不能误吞面板关闭后立即复制的第一道题。
-                self.resume_sequence.store(
-                    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() },
-                    Ordering::Release,
-                );
+                self.mark_clipboard_baseline();
             }
             self.input_guard
                 .store(new.wrapping_add(4), Ordering::Release);
@@ -181,6 +185,7 @@ impl StateMachine {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let old = guard.0;
             // 丢弃健康检查前暂存的旧题，避免重置后重新派发。
+            self.mark_clipboard_baseline();
             self.input_guard.fetch_add(4, Ordering::Release);
             *guard = (State::Idle, false);
             old
