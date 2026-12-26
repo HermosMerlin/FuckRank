@@ -1,6 +1,6 @@
 [package]
 name = "fuckRank"
-version = "1.0.0"
+version = "0.4.0"
 edition = "2021"
 description = "fuckRank — C语言题目后台助手（Rust 重写版）"
 license = "MIT"

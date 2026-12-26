@@ -46,10 +46,10 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 
 ## 发布便携版
 
-推送形如 `v1.0.0` 的版本标签时，[Windows 便携版工作流](https://github.com/HermosMerlin/FuckRank/actions/workflows/release.yml) 会核对 Cargo 包版本、运行测试、构建 Windows x64 程序，再把 `fuckRank.exe` 和 `fuckRank.exe.sha256` 上传到 GitHub Release。普通分支推送不会发布。
+推送形如 `v0.4.0` 的版本标签时，[Windows 便携版工作流](https://github.com/HermosMerlin/FuckRank/actions/workflows/release.yml) 会核对 Cargo 包版本、运行测试、构建 Windows x64 程序，再把 `fuckRank.exe` 和 `fuckRank.exe.sha256` 上传到 GitHub Release。普通分支推送不会发布。
 
 1. 确认 `Cargo.toml` 和 `Cargo.lock` 中的项目版本一致，且对应提交已推送到 `main`。
-2. 在待发布的提交上创建并推送同版本标签。例如版本为 `1.0.0` 时，执行 `git tag v1.0.0` 和 `git push origin v1.0.0`。
+2. 在待发布的提交上创建并推送同版本标签。例如版本为 `0.4.0` 时，执行 `git tag v0.4.0` 和 `git push origin v0.4.0`。
 3. 只想验证构建时，在 Actions 中选择 **Windows 便携版 → Run workflow**。手动运行只生成保留 7 天的构建产物，不创建标签或 Release。
 
 ## 配置
