@@ -48,7 +48,8 @@ type Callback = Arc<dyn Fn(State) + Send + Sync>;
 
 /// 线程安全的状态机。
 pub struct StateMachine {
-    state: Mutex<State>,
+    /// 钩子要在同一次读取中区分代码输出和逐空待命，避免切换时吞错按键。
+    state: Mutex<(State, bool)>,
     on_change: Mutex<Option<Callback>>,
 }
 
@@ -61,33 +62,41 @@ impl Default for StateMachine {
 impl StateMachine {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(State::Idle),
+            state: Mutex::new((State::Idle, false)),
             on_change: Mutex::new(None),
         }
     }
 
     pub fn state(&self) -> State {
+        self.snapshot().0
+    }
+
+    pub(crate) fn snapshot(&self) -> (State, bool) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 尝试状态转换，成功返回 true。
     pub fn transition(&self, target: State) -> bool {
-        self.transition_inner(None, target)
+        self.transition_inner(None, target, false)
     }
 
     /// 仅当当前状态等于 `expected` 且迁移合法时执行状态转换，成功返回 true。
     pub fn transition_from(&self, expected: State, target: State) -> bool {
-        self.transition_inner(Some(expected), target)
+        self.transition_inner(Some(expected), target, false)
     }
 
-    fn transition_inner(&self, expected: Option<State>, target: State) -> bool {
+    pub(crate) fn start_fill(&self) -> bool {
+        self.transition_inner(Some(State::Ready), State::Typing, true)
+    }
+
+    fn transition_inner(&self, expected: Option<State>, target: State, filling: bool) -> bool {
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let from = *guard;
+            let from = guard.0;
             if expected.is_some_and(|exp| from != exp) || !from.can_transition_to(target) {
                 Err(from)
             } else {
-                *guard = target;
+                *guard = (target, filling);
                 Ok(())
             }
         };
@@ -123,8 +132,8 @@ impl StateMachine {
     pub fn force_reset(&self) {
         let old = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let old = *guard;
-            *guard = State::Idle;
+            let old = guard.0;
+            *guard = (State::Idle, false);
             old
         };
         log::info!("强制重置: {} -> IDLE", old.name());
@@ -147,6 +156,22 @@ impl StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_mode_stays_scoped_to_one_typing_session() {
+        let sm = StateMachine::new();
+        assert!(!sm.start_fill());
+        assert!(sm.transition(State::Ready));
+        assert!(sm.start_fill());
+        assert_eq!(sm.snapshot(), (State::Typing, true));
+        assert!(sm.transition(State::Ready));
+        assert!(sm.transition(State::Typing));
+        assert_eq!(sm.snapshot(), (State::Typing, false));
+        assert!(sm.transition(State::Ready));
+        assert!(sm.start_fill());
+        sm.force_reset();
+        assert_eq!(sm.snapshot(), (State::Idle, false));
+    }
 
     #[test]
     fn idle_to_ready() {

@@ -3,7 +3,7 @@
 //! 使用 `WH_KEYBOARD_LL` 低级键盘钩子，必须运行在拥有消息循环的线程上。
 //! 钩子回调只做两件事：
 //!   1. 识别 Ctrl+Alt+G（带 300ms 防抖）；
-//!   2. 手动打字模式下拦截 a–z / ESC（返回 1 吞掉按键），其余按键放行。
+//!   2. 代码手动输出拦截 a–z / ESC，填空时仅拦截单按的 F / ESC。
 //!
 //! 回调绝不执行阻塞操作，只向 Worker 投递轻量任务。
 
@@ -11,12 +11,13 @@ use crate::state::{State, StateMachine};
 use crate::tasks::WorkerTask;
 use crate::typer::SELF_INJECTED_EXTRA_INFO;
 use crossbeam_channel::Sender;
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_ESCAPE, VK_G, VK_LWIN, VK_MENU, VK_RWIN,
-    VK_SHIFT, VK_Z,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_ESCAPE, VK_F, VK_G, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -55,10 +56,66 @@ pub enum ManualHookAction {
     SuppressTerminate,
     /// 拦截 a–z 并输出下一个字符。
     SuppressNextChar,
+    /// 拦截单按的 F 并输出一整空。
+    SuppressNextBlank,
     /// 吞掉按键但不推进输出（如仅 Shift+a–z 或孤立的 keyup）。
     Suppress,
     /// 放行。
     Pass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FKey {
+    Up,
+    Held,
+    Captured,
+}
+
+// 低级钩子只在安装它的主线程回调。跨状态跟踪 F，防止按住时误填或连发。
+thread_local! {
+    static F_KEY: Cell<FKey> = const { Cell::new(FKey::Up) };
+}
+
+/// 返回 None 时交给原有代码题按键逻辑处理。
+fn fill_key_action(
+    key: &Cell<FKey>,
+    vk: u32,
+    is_keydown: bool,
+    self_injected: bool,
+    filling: bool,
+    modified: bool,
+) -> Option<ManualHookAction> {
+    use ManualHookAction::*;
+    if self_injected {
+        return Some(Pass);
+    }
+    if vk == VK_F.0 as u32 {
+        let previous = key.get();
+        if !is_keydown {
+            key.set(FKey::Up);
+        } else if previous == FKey::Up {
+            if filling && !modified {
+                key.set(FKey::Captured);
+                return Some(SuppressNextBlank);
+            }
+            key.set(FKey::Held);
+        }
+        // 最后一空可能在松键前已转回 READY，仍需吞掉本次长按的后续事件。
+        if previous == FKey::Captured {
+            return Some(Suppress);
+        }
+    }
+    if !filling {
+        return None;
+    }
+    if vk == VK_ESCAPE.0 as u32 && !modified {
+        return Some(if is_keydown {
+            SuppressTerminate
+        } else {
+            Suppress
+        });
+    }
+    Some(Pass)
 }
 
 /// 纯逻辑：手动模式下如何处理某个按键事件。
@@ -136,8 +193,8 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
     }
 
-    let state = ctx.sm.state();
-    let (ctrl_or_alt_or_win, shift) = if ctx.manual_mode && state == State::Typing {
+    let (state, filling) = ctx.sm.snapshot();
+    let (ctrl_or_alt_or_win, shift) = if (ctx.manual_mode || filling) && state == State::Typing {
         (
             is_key_down(VK_CONTROL)
                 || is_key_down(VK_MENU)
@@ -149,16 +206,29 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         (false, false)
     };
 
-    let action = classify_manual_key(
-        kb.vkCode,
-        is_keydown,
-        self_injected,
-        ctx.manual_mode,
-        state,
-        ctrl_or_alt_or_win,
-        shift,
-    );
-    if state == State::Typing || kb.vkCode == VK_G.0 as u32 {
+    let action = F_KEY
+        .with(|key| {
+            fill_key_action(
+                key,
+                kb.vkCode,
+                is_keydown,
+                self_injected,
+                filling,
+                ctrl_or_alt_or_win || shift,
+            )
+        })
+        .unwrap_or_else(|| {
+            classify_manual_key(
+                kb.vkCode,
+                is_keydown,
+                self_injected,
+                ctx.manual_mode,
+                state,
+                ctrl_or_alt_or_win,
+                shift,
+            )
+        });
+    if !filling && (state == State::Typing || kb.vkCode == VK_G.0 as u32) {
         log::debug!(
             "hook: vk=0x{:02X} keydown={} self_injected={} (raw_injected={}, extra=0x{:X}) manual={} state={} mod={} shift={} action={:?}",
             kb.vkCode,
@@ -180,6 +250,10 @@ unsafe fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
         ManualHookAction::SuppressNextChar => {
             let _ = ctx.tx.send(WorkerTask::TypeNextChar);
+            Some(LRESULT(1))
+        }
+        ManualHookAction::SuppressNextBlank => {
+            let _ = ctx.tx.send(WorkerTask::TypeNextBlank);
             Some(LRESULT(1))
         }
         ManualHookAction::Suppress => Some(LRESULT(1)),
@@ -254,6 +328,55 @@ mod tests {
         assert!(!is_physical_hotkey(VK_G.0 as u32, true, true, true, true));
         assert!(!is_physical_hotkey(VK_G.0 as u32, false, false, true, true));
         assert!(is_physical_hotkey(VK_G.0 as u32, true, false, true, true));
+    }
+
+    #[test]
+    fn fill_consumes_one_f_press_even_when_last_blank_finishes_before_keyup() {
+        use ManualHookAction::*;
+        let key = Cell::new(FKey::Up);
+        let f = |down, filling| fill_key_action(&key, VK_F.0 as u32, down, false, filling, false);
+        assert_eq!(f(true, true), Some(SuppressNextBlank));
+        assert_eq!(f(true, true), Some(Suppress));
+        assert_eq!(f(true, false), Some(Suppress));
+        assert_eq!(f(false, false), Some(Suppress));
+        assert_eq!(f(true, false), None);
+        assert_eq!(f(false, false), None);
+        assert_eq!(f(true, true), Some(SuppressNextBlank));
+    }
+
+    #[test]
+    fn fill_requires_a_fresh_unmodified_press_and_ignores_own_input() {
+        use ManualHookAction::*;
+        let key = Cell::new(FKey::Up);
+        let f = |down, injected, filling, modified| {
+            fill_key_action(&key, VK_F.0 as u32, down, injected, filling, modified)
+        };
+        assert_eq!(f(true, false, false, false), None);
+        assert_eq!(f(true, false, true, false), Some(Pass));
+        assert_eq!(f(false, false, true, false), Some(Pass));
+        assert_eq!(f(true, false, true, true), Some(Pass));
+        assert_eq!(f(true, false, true, false), Some(Pass));
+        assert_eq!(f(false, false, true, false), Some(Pass));
+        assert_eq!(f(true, true, true, false), Some(Pass));
+        assert_eq!(f(true, false, true, false), Some(SuppressNextBlank));
+        assert_eq!(f(false, true, true, false), Some(Pass));
+        assert_eq!(f(true, false, true, false), Some(Suppress));
+        assert_eq!(f(false, false, true, false), Some(Suppress));
+        assert_eq!(f(true, false, true, false), Some(SuppressNextBlank));
+    }
+
+    #[test]
+    fn fill_passes_other_keys_and_shortcuts_and_cancels_on_escape() {
+        use ManualHookAction::*;
+        let key = Cell::new(FKey::Up);
+        let action = |vk: VIRTUAL_KEY, modified| {
+            fill_key_action(&key, vk.0 as u32, true, false, true, modified)
+        };
+        for vk in [VK_A, VK_G, VK_Z, VIRTUAL_KEY(0x09), VIRTUAL_KEY(0x0D)] {
+            assert_eq!(action(vk, false), Some(Pass));
+        }
+        assert_eq!(action(VK_ESCAPE, true), Some(Pass));
+        assert_eq!(action(VK_ESCAPE, false), Some(SuppressTerminate));
     }
 
     #[test]

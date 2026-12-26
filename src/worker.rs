@@ -6,12 +6,14 @@
 //!   - 强制重置递增 epoch，令在途请求/输出作废，且不会阻塞新请求。
 
 use crate::ai::AIClient;
-use crate::answer::{parse_answer, Answer, AnswerKind};
-use crate::clipboard::safe_paste;
+use crate::answer::{parse_answer, Answer, AnswerKind, FillQuestion};
+use crate::clipboard::{paste_with_retry, PasteError};
 use crate::config::Config;
 use crate::state::{State, StateMachine};
 use crate::tasks::{TrayCmd, WorkerTask};
-use crate::typer::{prepare_output_text, restore_layout, switch_to_english_layout, SavedLayout, Typer};
+use crate::typer::{
+    prepare_output_text, restore_layout, switch_to_english_layout, SavedLayout, Typer,
+};
 use crossbeam_channel::{Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -237,6 +239,10 @@ impl Shared {
                 self.request_and_apply(epoch, Some(text));
             }
             Ok(class) => {
+                if FillQuestion::detect(&text).is_some() {
+                    self.reject_fill(epoch, "未找到空位，请复制带有占位符的完整题目");
+                    return;
+                }
                 self.with_epoch(epoch, || {
                     log::info!("题目判定为 {}，不生成答案；回到就绪", class.name());
                     if self.sm.transition_from(State::Requesting, State::Ready) {
@@ -255,11 +261,31 @@ impl Shared {
         }
     }
 
+    fn reject_fill(&self, epoch: u64, reason: &str) {
+        self.with_epoch(epoch, || {
+            log::warn!("{reason}");
+            if self.sm.transition_from(State::Requesting, State::Ready) {
+                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                let _ = self.tray.send(TrayCmd::SetError(Some(reason.into())));
+            }
+        });
+    }
+
     fn request_and_apply(self: &Arc<Self>, epoch: u64, text: Option<String>) {
         let text = match text {
             Some(t) => t,
             None => {
-                let t = safe_paste(5, 0.05);
+                let t = match paste_with_retry(5, 0.05) {
+                    Ok(t) => t,
+                    Err(PasteError::Selection(msg)) => {
+                        self.reject_fill(epoch, msg);
+                        return;
+                    }
+                    Err(PasteError::Read(msg)) => {
+                        self.fail_request(epoch, &msg);
+                        return;
+                    }
+                };
                 // 标记为已见，避免剪贴板监听线程对同一内容重复触发。
                 if let Ok(mut guard) = self.last_clip.lock() {
                     *guard = t.clone();
@@ -304,7 +330,17 @@ impl Shared {
 
         match parse_answer(&raw, &text) {
             None => {
-                // 选择题/判断题解析失败：保持就绪，不打字，可再按热键重试
+                // 协议不匹配时保持就绪，不打字，可再按热键重试。
+                if let Some(fill) = FillQuestion::detect(&text) {
+                    let count = fill.count();
+                    let reason = if count == 0 {
+                        "未找到空位，请复制带有占位符的完整题目".to_owned()
+                    } else {
+                        format!("未取得 {count} 空的有效答案，请连同题干复制或按热键重试")
+                    };
+                    self.reject_fill(epoch, &reason);
+                    return;
+                }
                 self.with_epoch(epoch, || {
                     self.clear_answers();
                     let _ = self.tray.send(TrayCmd::SetAnswer(None));
@@ -327,6 +363,9 @@ impl Shared {
                         return false;
                     }
                     let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+                    if answer.kind == AnswerKind::Fill {
+                        return self.start_fill_locked(answer.blanks.len());
+                    }
                     log::info!(
                         "答案已就绪: {}，长度 {}",
                         answer.kind.name(),
@@ -528,7 +567,7 @@ impl Shared {
     pub fn type_next_char(&self) {
         let next = {
             let mut ws = self.lock_ws();
-            if !ws.manual_active {
+            if !ws.manual_active || ws.manual_chars.is_empty() {
                 return;
             }
             let mut idx = ws.manual_idx;
@@ -556,26 +595,71 @@ impl Shared {
         }
     }
 
-    pub fn terminate_manual(&self) {
-        let (transitioned, saved_layout) = {
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            let saved_layout = {
-                let mut ws = self.lock_ws();
-                if !ws.manual_active {
-                    return;
-                }
-                clear_all_ws(&mut ws)
-            };
+    /// 持有 control 时调用。任何打字模式都只进入待命，不切输入法或自动输出。
+    fn start_fill_locked(&self, total: usize) -> bool {
+        if !self.sm.start_fill() {
+            self.clear_answers();
             let _ = self.tray.send(TrayCmd::SetAnswer(None));
-            let transitioned = if self.sm.transition_from(State::Typing, State::Ready) {
-                let _ = self.tray.send(TrayCmd::SetState(State::Ready));
-                log::info!("手动输出完成");
-                true
-            } else {
-                false
-            };
-            (transitioned, saved_layout)
+            return false;
+        }
+        let mut ws = self.lock_ws();
+        ws.manual_active = true;
+        ws.manual_idx = 0;
+        let _ = self.tray.send(TrayCmd::SetState(State::Typing));
+        let _ = self.tray.send(TrayCmd::FillProgress {
+            total,
+            remaining: total,
+        });
+        log::info!("填空答案已就绪，共 {total} 空，选好输入框按 F，Esc 取消");
+        true
+    }
+
+    /// 一次按键只向当前焦点发送一空。发送失败时停止，避免后续答案错位。
+    fn type_next_blank(&self, send: impl FnOnce(&str) -> bool) {
+        let guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.sm.snapshot().1 {
+            return;
+        }
+        let mut ws = self.lock_ws();
+        let Some(answer) = &ws.answer else { return };
+        let Some(blank) = answer.blanks.get(ws.manual_idx) else {
+            return;
         };
+        let total = answer.blanks.len();
+        if send(blank) {
+            ws.manual_idx += 1;
+            let remaining = total - ws.manual_idx;
+            let _ = self.tray.send(TrayCmd::FillProgress { total, remaining });
+            if remaining > 0 {
+                return;
+            }
+        } else {
+            log::error!("填空按键注入失败，已停止，请检查目标窗口后重新请求");
+        }
+        drop(ws);
+        self.finish_manual(guard);
+    }
+
+    pub fn terminate_manual(&self) {
+        let guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_manual(guard);
+    }
+
+    fn finish_manual(&self, guard: std::sync::MutexGuard<'_, ()>) {
+        let saved_layout = {
+            let mut ws = self.lock_ws();
+            if !ws.manual_active {
+                return;
+            }
+            clear_all_ws(&mut ws)
+        };
+        let _ = self.tray.send(TrayCmd::SetAnswer(None));
+        let transitioned = self.sm.transition_from(State::Typing, State::Ready);
+        if transitioned {
+            let _ = self.tray.send(TrayCmd::SetState(State::Ready));
+            log::info!("手动输出结束");
+        }
+        drop(guard);
         if let Some(saved) = saved_layout {
             restore_layout(saved);
         }
@@ -639,6 +723,9 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<WorkerTask>) {
             WorkerTask::Request(text) => shared.do_request(text),
             WorkerTask::AutoCheck(text) => shared.auto_check(text),
             WorkerTask::TypeNextChar => shared.type_next_char(),
+            WorkerTask::TypeNextBlank => {
+                shared.type_next_blank(|text| shared.typer.type_blank(text))
+            }
             WorkerTask::TerminateManual => shared.terminate_manual(),
             WorkerTask::ForceReset => shared.force_reset(),
             WorkerTask::Quit => {
@@ -700,6 +787,72 @@ pub fn advance_manual(chars: &[char], idx: &mut usize) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filling_worker() -> (Shared, Receiver<TrayCmd>) {
+        let config = Config {
+            clipboard_watch_enabled: false,
+            ..Config::default()
+        };
+        let sm = Arc::new(StateMachine::new());
+        assert!(sm.transition(State::Ready));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let shared = Shared::new(
+            config.clone(),
+            sm,
+            tx,
+            Arc::new(AIClient::new(config)),
+            Arc::new(Mutex::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+        );
+        shared.with_epoch(0, || {
+            shared.lock_ws().answer = parse_answer("[[FILL]]\n[\" {x} \",\"int &\"]", "f(@@, @@);");
+            assert!(shared.start_fill_locked(2));
+        });
+        (shared, rx)
+    }
+
+    #[test]
+    fn each_press_delivers_exactly_one_blank_and_finishes_once() {
+        let (shared, rx) = filling_worker();
+        let mut sent = Vec::new();
+        for (idx, expected) in [" {x} ", "int &"].iter().enumerate() {
+            assert_eq!(shared.sm.snapshot(), (State::Typing, true));
+            shared.type_next_char();
+            shared.type_next_blank(|text| {
+                sent.push(text.to_owned());
+                true
+            });
+            assert_eq!(sent.len(), idx + 1);
+            assert_eq!(&sent[idx], expected);
+        }
+        assert_eq!(shared.sm.snapshot(), (State::Ready, false));
+        assert!(shared.answer().is_none());
+        shared.type_next_blank(|_| panic!("不能在末空后再次输出"));
+        let progress: Vec<_> = rx
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                TrayCmd::FillProgress { total, remaining } => Some((total, remaining)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress, [(2, 2), (2, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn cancelled_or_failed_fill_discards_all_remaining_blanks() {
+        for end in [State::Idle, State::Ready] {
+            let (shared, _rx) = filling_worker();
+            if end == State::Idle {
+                shared.type_next_blank(|_| true);
+                shared.abort_typing();
+            } else {
+                shared.type_next_blank(|_| false);
+            }
+            assert_eq!(shared.sm.snapshot(), (end, false));
+            assert!(shared.answer().is_none());
+            shared.type_next_blank(|_| panic!("终止后残留了答案"));
+        }
+    }
 
     #[test]
     fn hotkey_choice_re_requests() {

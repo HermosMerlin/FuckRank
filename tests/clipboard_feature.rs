@@ -78,15 +78,19 @@ type WorkerFixture = (
 );
 
 fn start_worker(http: FakeHttp) -> WorkerFixture {
+    start_worker_with_config(http, config())
+}
+
+fn start_worker_with_config(http: FakeHttp, config: Config) -> WorkerFixture {
     let sm = Arc::new(StateMachine::new());
     assert!(sm.transition(State::Ready));
 
     let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
-    let ai = Arc::new(AIClient::with_http(config(), Arc::new(http), 0));
+    let ai = Arc::new(AIClient::with_http(config.clone(), Arc::new(http), 0));
     let running = Arc::new(AtomicBool::new(true));
     let last_clip = Arc::new(Mutex::new(String::new()));
     let shared = Arc::new(Shared::new(
-        config(),
+        config,
         sm.clone(),
         tray_tx,
         ai,
@@ -98,6 +102,72 @@ fn start_worker(http: FakeHttp) -> WorkerFixture {
     let worker_shared = shared.clone();
     let handle = std::thread::spawn(move || worker::run(worker_shared, rx));
     (shared, sm, tx, tray_rx, handle)
+}
+
+#[test]
+fn fill_waits_for_input_in_both_modes_and_esc_clears_it() {
+    for mode in ["manual", "auto"] {
+        let (shared, sm, tx, rx, handle) = start_worker_with_config(
+            FakeHttp {
+                classify_content: "[[NO]]",
+                answer_content: "[[FILL]]\n[\"int&\", \"int&\"]",
+            },
+            Config {
+                clipboard_watch_enabled: false,
+                typing_mode: mode.into(),
+                ..config()
+            },
+        );
+        let question = "void exchange(@@ x, @@ y);".to_string();
+        let task = if mode == "manual" {
+            WorkerTask::AutoCheck(question)
+        } else {
+            WorkerTask::Request(Some(question))
+        };
+        tx.send(task).unwrap();
+        let wait = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        loop {
+            if let TrayCmd::FillProgress { total, remaining } = wait() {
+                assert_eq!((total, remaining), (2, 2));
+                break;
+            }
+        }
+        assert_eq!(sm.state(), State::Typing);
+        assert!(shared.cached_answer().is_empty());
+        assert_eq!(shared.answer().unwrap().blanks, ["int&", "int&"]);
+        tx.send(WorkerTask::TerminateManual).unwrap();
+        while !matches!(wait(), TrayCmd::SetState(State::Ready)) {}
+        assert!(shared.answer().is_none());
+        tx.send(WorkerTask::Quit).unwrap();
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn invalid_fill_never_falls_back_to_typing_code() {
+    for answer_content in ["[[CODE]]\nint main() {}", "[[FILL]]\n[\"int&\"]"] {
+        let (shared, sm, tx, rx, handle) = start_worker(FakeHttp {
+            classify_content: "[[YES:CODE]]",
+            answer_content,
+        });
+        tx.send(WorkerTask::AutoCheck("void f(@@ x, @@ y);".into()))
+            .unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                TrayCmd::SetState(State::Ready) => break,
+                TrayCmd::SetAnswer(Some(_)) => panic!("不应缓存错标或缺失的答案"),
+                _ => {}
+            }
+        }
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TrayCmd::SetError(Some(msg)) if msg.contains("2 空")
+        ));
+        assert_eq!(sm.state(), State::Ready);
+        assert!(shared.answer().is_none());
+        tx.send(WorkerTask::Quit).unwrap();
+        handle.join().unwrap();
+    }
 }
 
 #[test]

@@ -15,6 +15,8 @@ pub enum WorkerTask {
     AutoCheck(String),
     /// 手动打字模式：输出下一个字符。
     TypeNextChar,
+    /// 填空时单按 F，只向当前焦点发送一个答案。
+    TypeNextBlank,
     /// 手动打字模式：ESC 终止。
     TerminateManual,
     /// 强制重置为空闲。
@@ -28,6 +30,7 @@ pub enum WorkerTask {
 pub enum TrayCmd {
     SetState(State),
     SetAnswer(Option<Answer>),
+    FillProgress { total: usize, remaining: usize },
     SetError(Option<String>),
     Stop,
 }

@@ -115,6 +115,23 @@ fn send_unicode(ch: char) -> bool {
     true
 }
 
+/// 只生成当前空的 Unicode 按键对，保留首尾空格，禁止控制字符。
+fn blank_inputs(text: &str) -> Option<Vec<INPUT>> {
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut inputs = Vec::new();
+    for unit in text.encode_utf16() {
+        inputs.push(key_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+        inputs.push(key_input(
+            VIRTUAL_KEY(0),
+            unit,
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+        ));
+    }
+    Some(inputs)
+}
+
 fn press_vk(vk: VIRTUAL_KEY, extended: bool) -> bool {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if extended {
@@ -169,6 +186,11 @@ pub struct Typer {
 impl Typer {
     pub fn new(config: Config) -> Self {
         Self { config }
+    }
+
+    /// 一次注入一整空，不切换焦点或输入法，不执行编辑器补全处理。
+    pub(crate) fn type_blank(&self, text: &str) -> bool {
+        blank_inputs(text).is_some_and(|inputs| send_inputs(&inputs))
     }
 
     /// 输出单个字符，不含延迟和布局切换；注入失败时返回 false。
@@ -383,6 +405,31 @@ mod tests {
         let (min_ms, max_ms) = normalized_pause_range(12000, 3000);
         let sample = rand::thread_rng().gen_range(min_ms..=max_ms);
         assert!((3000..=12000).contains(&sample));
+    }
+
+    #[test]
+    fn blank_preserves_spaces_braces_and_utf16_without_navigation() {
+        let text = " {中文😀} ";
+        let inputs = blank_inputs(text).unwrap();
+        assert_eq!(inputs.len(), 2 * text.encode_utf16().count());
+        let pair_flags = [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP];
+        for (pair, unit) in inputs.as_chunks::<2>().0.iter().zip(text.encode_utf16()) {
+            for (input, flags) in pair.iter().zip(pair_flags) {
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+                let key = unsafe { input.Anonymous.ki };
+                assert_eq!(key.wVk, VIRTUAL_KEY(0));
+                assert_eq!(key.wScan, unit);
+                assert_eq!(key.dwFlags, flags);
+                assert_eq!(key.dwExtraInfo, SELF_INJECTED_EXTRA_INFO);
+            }
+        }
+    }
+
+    #[test]
+    fn blank_rejects_empty_or_control_characters_before_injection() {
+        for text in ["", "  ", "x\ty", "x\r", "x\n", "x\0", "x\u{8}", "x\u{1b}"] {
+            assert!(blank_inputs(text).is_none());
+        }
     }
 
     #[test]

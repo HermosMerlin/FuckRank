@@ -4,6 +4,7 @@
 //!   - 云朵主体：4 个重叠椭圆
 //!   - 状态点：右下角，白描边 + 彩色圆点
 //!   - 答案行：READY 且持有单选/判断答案时，用同尺寸点代替状态点
+//!   - 程序填空：用数字显示剩余空数
 
 use crate::answer::{Answer, AnswerKind};
 use crate::state::State;
@@ -181,6 +182,46 @@ pub fn render(state: State, answer: Option<&Answer>) -> Rgba16 {
     img
 }
 
+/// 3×5 点阵放大两倍，双位数之间保留两列空白。超过两位时显示加号，悬停可看准确数字。
+pub(crate) fn render_remaining(remaining: usize) -> Rgba16 {
+    const GLYPHS: [[u8; 5]; 11] = [
+        [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+        [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+        [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+        [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+        [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+        [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+        [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+        [0b111, 0b001, 0b010, 0b010, 0b010], // 7
+        [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+        [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+        [0b000, 0b010, 0b111, 0b010, 0b000], // +
+    ];
+    let mut img = Rgba16::new();
+    img.fill_rect(0, 2, 15, 13, ANSWER_SOCKET);
+    img.fill_rect(2, 0, 13, 15, ANSWER_SOCKET);
+    let mut draw = |digit: usize, left: i32| {
+        for (row, bits) in GLYPHS[digit].iter().enumerate() {
+            for col in 0..3 {
+                if bits & (0b100 >> col) != 0 {
+                    let x = left + col * 2;
+                    let y = 3 + row as i32 * 2;
+                    img.fill_rect(x, y, x + 1, y + 1, WHITE);
+                }
+            }
+        }
+    };
+    match remaining {
+        0..=9 => draw(remaining, 5),
+        10..=99 => {
+            draw(remaining / 10, 1);
+            draw(remaining % 10, 9);
+        }
+        _ => draw(10, 5),
+    }
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +354,20 @@ mod tests {
             .map(|k| render(State::Ready, Some(&Answer::single(*k))).into_rgba())
             .collect();
         assert_eq!(images.len(), 4);
+    }
+
+    #[test]
+    fn remaining_counts_are_distinct_and_never_wrap() {
+        let images: std::collections::HashSet<_> =
+            (1..=100).map(|n| render_remaining(n).into_rgba()).collect();
+        assert_eq!(images.len(), 100);
+        assert_eq!(render_remaining(usize::MAX), render_remaining(100));
+        let ten = render_remaining(10);
+        assert_eq!(ten.pixel(3, 3), WHITE);
+        assert_eq!(ten.pixel(9, 3), WHITE);
+        for y in 3..=12 {
+            assert_eq!(ten.pixel(7, y), ANSWER_SOCKET);
+            assert_eq!(ten.pixel(8, y), ANSWER_SOCKET);
+        }
     }
 }

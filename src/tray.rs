@@ -18,6 +18,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const TITLE: &str = "fuckRank — Ctrl+Alt+G";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FillProgress {
+    total: usize,
+    remaining: usize,
+}
+
+impl FillProgress {
+    fn tooltip(self) -> String {
+        format!(
+            "{TITLE}\n程序填空共 {} 空，剩余 {} 空\n选好第 {} 个输入框后按 F 填入，Esc 取消",
+            self.total,
+            self.remaining,
+            self.total - self.remaining + 1,
+        )
+    }
+}
+
+fn next_progress(
+    current: Option<FillProgress>,
+    state: State,
+    cmd: &TrayCmd,
+) -> Option<FillProgress> {
+    match *cmd {
+        TrayCmd::FillProgress { total, remaining } => (state == State::Typing
+            && (1..=total).contains(&remaining))
+        .then_some(FillProgress { total, remaining }),
+        TrayCmd::SetState(next) if next != State::Typing => None,
+        TrayCmd::SetAnswer(_) | TrayCmd::Stop => None,
+        _ => current,
+    }
+}
+
 pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<WorkerTask>) {
     let menu = Menu::new();
     let reset_item = MenuItem::new("强制重置为空闲", true, None);
@@ -33,11 +65,12 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
     let mut state = State::Idle;
     let mut answer: Option<Answer> = None;
     let mut last_error: Option<String> = None;
+    let mut progress = None;
 
     let tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(TITLE)
-        .with_icon(make_icon(state, answer.as_ref()))
+        .with_icon(make_icon(state, answer.as_ref(), None))
         .build()
     {
         Ok(tray) => tray,
@@ -57,36 +90,46 @@ pub fn run(rx: Receiver<TrayCmd>, reset_tx: Sender<WorkerTask>, quit_tx: Sender<
             }
         }
 
-        // 状态 / 答案更新
-        loop {
-            match rx.try_recv() {
-                Ok(TrayCmd::SetState(next)) => {
-                    let cleared = should_clear_error(next) && last_error.take().is_some();
-                    if next != state {
-                        state = next;
-                        let _ = tray.set_icon(Some(make_icon(state, answer.as_ref())));
-                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
-                    } else if cleared {
-                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
+        // 同一轮的状态、答案与进度一起刷新，避免切换时短暂显示上一题的数字。
+        let mut changed = false;
+        while let Ok(cmd) = rx.try_recv() {
+            let next = next_progress(progress, state, &cmd);
+            changed |= next != progress;
+            progress = next;
+            match cmd {
+                TrayCmd::SetState(next) => {
+                    if should_clear_error(next) {
+                        changed |= last_error.take().is_some();
                     }
+                    changed |= state != next;
+                    state = next;
                 }
-                Ok(TrayCmd::SetAnswer(next)) => {
+                TrayCmd::SetAnswer(next) => {
                     answer = next;
-                    if state == State::Ready {
-                        let _ = tray.set_icon(Some(make_icon(state, answer.as_ref())));
-                        let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
-                    }
+                    changed |= state == State::Ready;
                 }
-                Ok(TrayCmd::SetError(err)) => {
+                TrayCmd::SetError(err) => {
                     last_error = err.filter(|s| !s.is_empty());
-                    let _ = tray.set_tooltip(Some(format_tooltip(last_error.as_deref())));
+                    changed = true;
                 }
-                Ok(TrayCmd::Stop) => {
+                TrayCmd::FillProgress { .. } => {}
+                TrayCmd::Stop => {
                     let _ = tray.set_visible(false);
                     log::info!("托盘已停止");
                     return;
                 }
-                Err(_) => break,
+            }
+        }
+        if changed {
+            let icon = make_icon(state, answer.as_ref(), progress);
+            let tooltip = progress
+                .map(FillProgress::tooltip)
+                .unwrap_or_else(|| format_tooltip(last_error.as_deref()));
+            if let Err(e) = tray.set_icon(Some(icon)) {
+                log::warn!("更新托盘图标失败: {e}");
+            }
+            if let Err(e) = tray.set_tooltip(Some(tooltip)) {
+                log::warn!("更新托盘提示失败: {e}");
             }
         }
 
@@ -121,8 +164,12 @@ fn format_tooltip(error: Option<&str>) -> String {
     }
 }
 
-fn make_icon(state: State, answer: Option<&Answer>) -> Icon {
-    let rgba = icon::render(state, answer).into_rgba();
+fn make_icon(state: State, answer: Option<&Answer>, progress: Option<FillProgress>) -> Icon {
+    let rgba = match progress {
+        Some(p) => icon::render_remaining(p.remaining),
+        None => icon::render(state, answer),
+    }
+    .into_rgba();
     Icon::from_rgba(rgba, icon::SIZE, icon::SIZE).expect("16x16 RGBA 图标必定合法")
 }
 
@@ -144,7 +191,42 @@ mod tests {
             State::Typing,
             State::Error,
         ] {
-            let _ = make_icon(state, None);
+            let _ = make_icon(state, None, None);
+        }
+    }
+
+    #[test]
+    fn fill_progress_tracks_remaining_and_clears_with_output() {
+        let cmd = TrayCmd::FillProgress {
+            total: 12,
+            remaining: 5,
+        };
+        let progress = next_progress(None, State::Typing, &cmd);
+        let tip = progress.unwrap().tooltip();
+        assert!(tip.contains("共 12 空，剩余 5 空"));
+        assert!(tip.contains("第 8 个输入框"));
+        assert!(tip.contains("按 F") && tip.contains("Esc 取消"));
+        assert_eq!(
+            next_progress(progress, State::Typing, &TrayCmd::SetState(State::Typing)),
+            progress
+        );
+        for state in [State::Ready, State::Idle, State::Error, State::Requesting] {
+            assert_eq!(next_progress(None, state, &cmd), None);
+            assert_eq!(
+                next_progress(progress, State::Typing, &TrayCmd::SetState(state)),
+                None
+            );
+        }
+        assert_eq!(
+            next_progress(progress, State::Typing, &TrayCmd::SetAnswer(None)),
+            None
+        );
+        for remaining in [0, 13] {
+            let cmd = TrayCmd::FillProgress {
+                total: 12,
+                remaining,
+            };
+            assert_eq!(next_progress(progress, State::Typing, &cmd), None);
         }
     }
 
