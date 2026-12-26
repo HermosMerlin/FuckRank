@@ -63,6 +63,7 @@ fn config() -> Config {
         output_mode: "optimized".to_string(),
         editor_auto_brace: false,
         answer_language: "C++".to_string(),
+        custom_languages: vec![],
         typing_mode: "manual".to_string(),
         clipboard_watch_enabled: true,
         clipboard_watch_interval_ms: 100,

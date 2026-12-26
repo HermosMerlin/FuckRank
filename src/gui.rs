@@ -1,13 +1,13 @@
 //! Slint 设置窗口按需创建。窗口线程独占界面对象，其他线程只投递事件。
 
-use crate::config::{Config, DEEPSEEK_URL};
+use crate::config::{Config, BUILTIN_LANGUAGES, DEEPSEEK_URL};
 use crate::question_client::QuestionClient;
 use crate::state::{State, PANEL, PAUSED};
 use crate::tasks::{TrayCmd, WorkerTask};
 use crate::worker::Shared;
 use crossbeam_channel::{bounded, Sender};
 use slint::winit_030::WinitWindowAccessor;
-use slint::{CloseRequestResponse, Color, ComponentHandle, Weak};
+use slint::{CloseRequestResponse, Color, ComponentHandle, Model, Weak};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -175,7 +175,19 @@ fn fill(ui: &SettingsWindow, c: &Config) {
     ui.set_manual_id(false);
     ui.set_probe_error(false);
     ui.set_testing(false);
-    ui.set_language(c.answer_language.as_str().into());
+    let languages = BUILTIN_LANGUAGES
+        .map(String::from)
+        .into_iter()
+        .chain(c.custom_languages.clone())
+        .collect::<Vec<_>>();
+    ui.set_adding(false);
+    ui.set_languages(strings(&languages));
+    ui.set_language_index(
+        languages
+            .iter()
+            .position(|s| *s == c.answer_language)
+            .unwrap_or(1) as i32,
+    );
     ui.set_automatic(c.typing_mode == "auto");
     ui.set_optimized(c.output_mode == "optimized");
     ui.set_auto_brace(c.editor_auto_brace);
@@ -237,6 +249,15 @@ fn bounded_number(raw: &str, min: u64, max: u64, name: &str) -> Result<u64, Stri
 
 fn read_form(ui: &SettingsWindow, mut c: Config) -> Result<Config, String> {
     connection(ui, &mut c)?;
+    if ui.get_adding() {
+        return Err("请先确认添加语言，或取消添加".into());
+    }
+    c.custom_languages = ui
+        .get_languages()
+        .iter()
+        .skip(BUILTIN_LANGUAGES.len())
+        .map(|s| s.to_string())
+        .collect();
     c.answer_language = ui.get_language().trim().to_owned();
     if c.answer_language.is_empty() {
         return Err("请填写答案语言".into());
@@ -381,6 +402,37 @@ fn create_window(
         .into(),
     );
     ui.set_running_ocr(config.ocr_enabled);
+    let weak = ui.as_weak();
+    ui.on_edit_language(move |add| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut list = ui
+            .get_languages()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        let index = if add {
+            let name = ui.get_new_language().trim().to_owned();
+            if name.is_empty() {
+                message(&ui, true, "语言名称不能为空");
+                return;
+            }
+            ui.set_adding(false);
+            list.iter().position(|s| s == &name).unwrap_or_else(|| {
+                list.push(name);
+                list.len() - 1
+            })
+        } else {
+            let i = ui.get_language_index() as usize;
+            if i < BUILTIN_LANGUAGES.len() || i >= list.len() {
+                return;
+            }
+            list.remove(i);
+            1
+        };
+        ui.set_languages(strings(&list));
+        ui.set_language_index(index as i32);
+        message(&ui, false, "语言选择已更新，保存并重启后生效");
+    });
     let saved = Rc::new(RefCell::new(config.clone()));
     let weak = ui.as_weak();
     let previous = saved.clone();
@@ -509,13 +561,18 @@ mod tests {
                         .unwrap();
                 }
             }
-            ui.set_language("Rust".into());
+            ui.set_new_language("Rust".into());
+            ui.invoke_edit_language(true);
+            assert_eq!(ui.get_language(), "Rust");
+            ui.invoke_edit_language(false);
+            assert_eq!(ui.get_language(), "C++");
             ui.set_chance("NaN".into());
             ui.invoke_save(false);
             assert!(ui.get_failed());
             ui.invoke_revert();
             assert_eq!(ui.get_language(), "C++");
-            ui.set_language("Rust".into());
+            ui.set_new_language("Rust".into());
+            ui.invoke_edit_language(true);
             ui.invoke_save(false);
             assert!(!ui.get_failed());
             ui.invoke_toggle_pause();

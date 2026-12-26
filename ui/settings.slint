@@ -131,7 +131,12 @@ export component SettingsWindow inherits Window {
             root.lookup(false);
         }
     }
-    in-out property <string> language;
+    in-out property <[string]> languages;
+    in-out property <int> language-index;
+    out property <string> language: root.languages[root.language-index];
+    in-out property <string> new-language;
+    in-out property <bool> adding;
+    callback edit-language(bool);
     in-out property <bool> automatic;
     in-out property <bool> optimized;
     in-out property <bool> auto-brace;
@@ -278,7 +283,21 @@ export component SettingsWindow inherits Window {
         if root.page == 2: VerticalLayout {
             spacing: 12px;
             Box {
-                Row { title: "答案语言"; Field { width: 205px; text <=> root.language; placeholder-text: "C++"; } }
+                Row {
+                    title: "答案语言";
+                    if !root.adding: Rectangle { width: 210px; ComboBox {
+                        width: parent.width; height: 34px;
+                        model: root.languages; current-index <=> root.language-index;
+                    } }
+                    if root.adding: Field { width: 210px; text <=> root.new-language; placeholder-text: "例如 Rust 2024"; }
+                    Rectangle { width: 82px; Button { height: 34px; text: root.adding ? "确认添加" : "添加…";
+                        clicked => { if root.adding { root.edit-language(true); } else {root.new-language = ""; root.adding = true;} }
+                    } }
+                    Rectangle { width: 80px; Button { height: 34px; text: root.adding ? "取消" : "删除";
+                        enabled: root.adding || root.language-index >= 3;
+                        clicked => { if root.adding {root.adding = false;} else { root.edit-language(false); } }
+                    } }
+                }
                 Rule {}
                 Row { title: "自动输入代码"; note: root.automatic ? "生成后自动逐字输出" : "按 A–Z 逐字输入，Esc 终止"; Switch { checked <=> root.automatic; } }
                 Rule {}

@@ -13,6 +13,29 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+pub const BUILTIN_LANGUAGES: [&str; 3] = ["C", "C++", "Python"];
+
+fn custom_languages(v: &Value) -> Vec<String> {
+    let mut result = Vec::new();
+    let selected = v["answer_language"].as_str().into_iter();
+    for name in v["custom_languages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(selected)
+        .map(str::trim)
+    {
+        if !name.is_empty()
+            && !BUILTIN_LANGUAGES.contains(&name)
+            && !result.iter().any(|s| s == name)
+        {
+            result.push(name.to_owned());
+        }
+    }
+    result
+}
+
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 #[derive(Clone, PartialEq, serde::Serialize)]
@@ -31,6 +54,7 @@ pub struct Config {
     pub editor_auto_brace: bool,
     /// 输出代码使用的语言，例如 "C"、"C++"、"Python"。
     pub answer_language: String,
+    pub custom_languages: Vec<String>,
     pub typing_mode: String,
     /// 新增：是否启用剪贴板定时监听。
     pub clipboard_watch_enabled: bool,
@@ -70,6 +94,7 @@ impl std::fmt::Debug for Config {
             .field("output_mode", &self.output_mode)
             .field("editor_auto_brace", &self.editor_auto_brace)
             .field("answer_language", &self.answer_language)
+            .field("custom_languages", &self.custom_languages)
             .field("typing_mode", &self.typing_mode)
             .field("clipboard_watch_enabled", &self.clipboard_watch_enabled)
             .field(
@@ -99,6 +124,7 @@ impl Default for Config {
             output_mode: "optimized".to_string(),
             editor_auto_brace: true,
             answer_language: "C++".to_string(),
+            custom_languages: vec![],
             typing_mode: "manual".to_string(),
             clipboard_watch_enabled: true,
             clipboard_watch_interval_ms: 1500,
@@ -148,6 +174,7 @@ impl Config {
             "output_mode": "optimized",
             "editor_auto_brace": true,
             "answer_language": "C++",
+            "custom_languages": [],
             "typing_mode": "manual",
             "clipboard_watch_enabled": true,
             "clipboard_watch_interval_ms": 1500,
@@ -210,6 +237,7 @@ impl Config {
             let mut changed = false;
             for key in [
                 "answer_language",
+                "custom_languages",
                 "clipboard_watch_enabled",
                 "clipboard_watch_interval_ms",
                 "ocr_enabled",
@@ -222,6 +250,11 @@ impl Config {
                         changed = true;
                     }
                 }
+            }
+            let normalized = json!(custom_languages(&Value::Object(map.clone())));
+            if map.get("custom_languages") != Some(&normalized) {
+                map.insert("custom_languages".into(), normalized);
+                changed = true;
             }
             for key in [
                 "health_check_mode",
@@ -296,7 +329,13 @@ impl Config {
                 &d.output_mode,
             ),
             editor_auto_brace: get_bool(v, "editor_auto_brace", d.editor_auto_brace),
-            answer_language: get_str(v, "answer_language", &d.answer_language),
+            answer_language: v["answer_language"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("C++")
+                .to_string(),
+            custom_languages: custom_languages(v),
             typing_mode: normalize_enum(
                 "typing_mode",
                 get_str(v, "typing_mode", &d.typing_mode),
@@ -514,6 +553,7 @@ mod tests {
             "output_mode",
             "editor_auto_brace",
             "answer_language",
+            "custom_languages",
             "clipboard_watch_enabled",
             "clipboard_watch_interval_ms",
             "ocr_enabled",
@@ -548,6 +588,25 @@ mod tests {
         let cfg = Config::load(&path);
         assert!(path.is_dir());
         assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn language_list_migrates_and_survives_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        write(
+            &path,
+            r#"{"answer_language":"Rust 2024","custom_languages":[" C ","Java","Java","",3]}"#,
+        );
+        let cfg = Config::load(&path);
+        assert_eq!(cfg.custom_languages, ["Java", "Rust 2024"]);
+        let mut changed = cfg.clone();
+        changed.answer_language = "Python".into();
+        changed.save_changes(&path, &cfg).unwrap();
+        assert_eq!(Config::load(&path), changed);
+        changed.custom_languages.remove(0);
+        changed.save_changes(&path, &Config::load(&path)).unwrap();
+        assert_eq!(Config::load(&path).custom_languages, ["Rust 2024"]);
     }
 
     #[test]

@@ -72,6 +72,7 @@ Cargo 产物为 `target\release\fuckRank.exe`，已嵌入多尺寸图标和 Carg
 | `api_key` | `""` | API 密钥 |
 | `base_url` | `https://api.deepseek.com` | 例如 `https://api.openai.com/v1` |
 | `model` | `""` | 模型名 |
+| `custom_languages` | `[]` | 自定义语言列表。内置 C、C++、Python 始终保留，添加或删除后保存生效 |
 | `answer_language` | `"C++"` | 生成代码使用的语言；与题目要求冲突时以此为准 |
 | `typing_mode` | `"manual"` | 代码题用 `manual` 按 a–z 逐字输出，或用 `auto` 自动逐字输出。填空题始终等你按 `F` |
 | `typing_delay_ms` | `300` | 字符之间的基础延迟 |
