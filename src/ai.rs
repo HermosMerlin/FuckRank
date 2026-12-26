@@ -28,6 +28,12 @@ const CLASSIFIER_PROMPT: &str = "你是题目识别器。判断用户文本是�
 [[YES:MULTI]] 多选题（本工具不支持作答）\n\
 [[NO]] 不是需要作答的题目";
 
+const EXTRACT_PROMPT: &str = "你是题目提取器。用户给出的是整块屏幕的 OCR 文字，混有网页导航、题号列表、倒计时、按钮、状态栏等无关内容。\n\
+请找出屏幕上当前正在作答的那一道题，只输出这道题的完整内容：题干、全部选项、输入输出格式与样例、代码模板（保留原有换行和缩进，填空位置保持原样）。\n\
+不要作答，不要解释，不要添加题目中没有的文字，不要输出 Markdown 代码围栏。\n\
+如果屏幕上有多道题，只输出最主要、最完整的一道。\n\
+如果屏幕上没有需要作答的题目，只输出 [[NO]]。";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestionClass {
     NotQuestion,
@@ -100,6 +106,18 @@ pub trait HttpClient: Send + Sync {
         connect_timeout_secs: u64,
         read_timeout_secs: u64,
     ) -> Result<HttpResponse, HttpError>;
+
+    /// 发送二进制 POST 请求（例如 OCR multipart 上传）。
+    fn post_bytes(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _body: &[u8],
+        _connect_timeout_secs: u64,
+        _read_timeout_secs: u64,
+    ) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Other("当前 HttpClient 不支持二进制请求".into()))
+    }
 }
 
 /// 默认 `ureq` 实现，复用持久连接池与 TLS 会话。
@@ -149,29 +167,50 @@ impl HttpClient for UreqClient {
             None => req.call(),
         };
 
-        match result {
-            Ok(resp) => to_response(resp),
-            // ureq 把 4xx/5xx 也当作 Err(Status)，这里统一转成正常响应交给上层判断。
-            Err(ureq::Error::Status(_, resp)) => to_response(resp),
-            Err(ureq::Error::Transport(t)) => {
-                let text = t.to_string();
-                let lower = text.to_ascii_lowercase();
-                match t.kind() {
-                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
-                        Err(HttpError::Connection(text))
-                    }
-                    _ if lower.contains("timed out") || lower.contains("timeout") => {
-                        Err(HttpError::Timeout)
-                    }
-                    _ if lower.contains("connection")
-                        || lower.contains("dns")
-                        || lower.contains("refused")
-                        || lower.contains("resolve") =>
-                    {
-                        Err(HttpError::Connection(text))
-                    }
-                    _ => Err(HttpError::Other(text)),
+        map_ureq_result(result)
+    }
+
+    fn post_bytes(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        connect_timeout_secs: u64,
+        read_timeout_secs: u64,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut req = self.agent.post(url).timeout(Duration::from_secs(
+            connect_timeout_secs.saturating_add(read_timeout_secs),
+        ));
+        for (key, value) in headers {
+            req = req.set(key, value);
+        }
+        map_ureq_result(req.send_bytes(body))
+    }
+}
+
+fn map_ureq_result(result: Result<ureq::Response, ureq::Error>) -> Result<HttpResponse, HttpError> {
+    match result {
+        Ok(resp) => to_response(resp),
+        // ureq 把 4xx/5xx 也当作 Err(Status)，这里统一转成正常响应交给上层判断。
+        Err(ureq::Error::Status(_, resp)) => to_response(resp),
+        Err(ureq::Error::Transport(t)) => {
+            let text = t.to_string();
+            let lower = text.to_ascii_lowercase();
+            match t.kind() {
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                    Err(HttpError::Connection(text))
                 }
+                _ if lower.contains("timed out") || lower.contains("timeout") => {
+                    Err(HttpError::Timeout)
+                }
+                _ if lower.contains("connection")
+                    || lower.contains("dns")
+                    || lower.contains("refused")
+                    || lower.contains("resolve") =>
+                {
+                    Err(HttpError::Connection(text))
+                }
+                _ => Err(HttpError::Other(text)),
             }
         }
     }
@@ -293,6 +332,84 @@ impl AIClient {
         }
         let content = message_text(&choices[0]);
         Ok(parse_classification(&content))
+    }
+
+    /// 调用 DeepSeek 官方 OCR API（`/v1/tools/ocr`）识别图片中的文字。
+    pub fn ocr_image(&self, png: &[u8]) -> Result<String, String> {
+        let key = self.config.ocr_key();
+        if key.is_empty() {
+            return Err("OCR 缺少 api_key（ocr_api_key / api_key）".to_string());
+        }
+
+        let url = ocr_url(&self.config.ocr_base_url);
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let boundary = format!("----fuckRankBoundary{millis}{:x}", rand::random::<u64>());
+        let body = build_multipart(&boundary, "text_recognition", "screen.png", "image/png", png);
+        let headers = vec![
+            ("Authorization".to_string(), format!("Bearer {key}")),
+            (
+                "Content-Type".to_string(),
+                format!("multipart/form-data; boundary={boundary}"),
+            ),
+        ];
+
+        let resp = self
+            .http
+            .post_bytes(&url, &headers, &body, 10, 180)
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format_api_error("OCR 请求失败", resp.status, &resp.body));
+        }
+
+        let data: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| format!("OCR 返回内容不是合法 JSON: {e}"))?;
+        let pages = data
+            .get("pages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "OCR 返回缺少 pages 字段".to_string())?;
+
+        let mut parts = Vec::with_capacity(pages.len());
+        for (idx, page) in pages.iter().enumerate() {
+            if page.get("finish_reason").and_then(Value::as_str) == Some("length") {
+                log::warn!("OCR 第 {} 页因长度上限被截断", idx + 1);
+            }
+            if let Some(text) = page.get("text").and_then(Value::as_str) {
+                parts.push(text);
+            }
+        }
+        let cleaned = clean_ocr_text(&parts.join("\n"));
+        log::info!(
+            "OCR 识别完成: {} 页，{} 字符",
+            pages.len(),
+            cleaned.chars().count()
+        );
+        Ok(cleaned)
+    }
+
+    /// 从整屏 OCR 文字中筛选出当前正在作答的题目正文。
+    pub fn extract_question(&self, ocr_text: &str) -> Result<Option<String>, String> {
+        let payload = build_chat_payload(&self.config, ocr_text, EXTRACT_PROMPT, 0.0);
+        let url = format!("{}/chat/completions", self.base_url);
+
+        let resp = self.send_chat_request(&url, payload)?;
+        if resp.status != 200 {
+            return Err(format_api_error("题目提取请求失败", resp.status, &resp.body));
+        }
+        let data: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| format!("题目提取返回内容不是合法 JSON: {e}"))?;
+        let choices = data
+            .get("choices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if choices.is_empty() {
+            return Err("题目提取返回空 choices".to_string());
+        }
+        let content = message_text(&choices[0]);
+        Ok(parse_extracted_question(&content))
     }
 
     /// 启动时检查 API 可用性。返回 (是否可用, 状态信息)。
@@ -447,6 +564,102 @@ fn format_api_error(prefix: &str, status: u16, body: &str) -> String {
         let detail = truncate_chars(raw_detail, MAX_ERROR_DETAIL_CHARS);
         format!("{prefix}: 状态码 {status} ({detail})")
     }
+}
+
+/// 拼装 DeepSeek 官方 OCR 端点，兼容 base_url 是否带 `/v1` 或末尾 `/`。
+pub fn ocr_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/tools/ocr")
+    } else {
+        format!("{trimmed}/v1/tools/ocr")
+    }
+}
+
+/// 构造官方 OCR 接口要求的 `multipart/form-data` 请求体（仅含 `purpose` 与 `file`）。
+fn build_multipart(
+    boundary: &str,
+    purpose: &str,
+    filename: &str,
+    content_type: &str,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(data.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"purpose\"\r\n\r\n\
+             {purpose}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn ocr_det_block_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]det[|｜]>.*?<[|｜]/det[|｜]>").unwrap())
+}
+
+fn ocr_ref_block_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<[|｜]ref[|｜]>.*?<[|｜]/ref[|｜]>").unwrap())
+}
+
+fn ocr_special_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[|｜][^>]*?[|｜]>").unwrap())
+}
+
+/// 清理 OCR 返回文本中的坐标/引用块与特殊标记。
+pub fn clean_ocr_text(raw: &str) -> String {
+    let without_det = ocr_det_block_re().replace_all(raw, "");
+    let without_ref = ocr_ref_block_re().replace_all(&without_det, "");
+    let without_tags = ocr_special_tag_re().replace_all(&without_ref, "");
+    without_tags.trim().to_string()
+}
+
+/// 解析筛选题目模型的输出；无题返回 `None`。
+pub fn parse_extracted_question(raw: &str) -> Option<String> {
+    let stripped = strip_think(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let first = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let normalized: String = first.nfkc().collect();
+    let cleaned_first = normalized.trim_matches(|c: char| c.is_whitespace() || c == '`' || c == '*');
+    if cleaned_first.to_ascii_uppercase().starts_with("[[NO]]") {
+        return None;
+    }
+
+    if let Some(inner) = unwrap_single_fence(trimmed) {
+        let inner = inner.trim();
+        return (!inner.is_empty()).then(|| inner.to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+fn unwrap_single_fence(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("```")?;
+    let newline_idx = rest.find('\n')?;
+    let body = &rest[newline_idx + 1..];
+    let body = body.trim_end_matches([' ', '\t', '\r', '\n']);
+    let inner = body.strip_suffix("```")?;
+    let inner = inner.trim_end_matches(['\r', '\n']);
+    if inner.contains("```") {
+        return None;
+    }
+    Some(inner)
 }
 
 fn language_instruction(config: &Config) -> String {
@@ -775,12 +988,23 @@ mod tests {
             clipboard_watch_enabled: false,
             clipboard_watch_interval_ms: 1500,
             health_check_mode: "models".to_string(),
+            ocr_enabled: true,
+            ocr_base_url: "https://api.deepseek.com".to_string(),
+            ocr_api_key: String::new(),
         }
+    }
+
+    struct ByteCall {
+        url: String,
+        headers: Vec<(String, String)>,
+        #[allow(dead_code)]
+        body: Vec<u8>,
     }
 
     struct FakeHttp {
         responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
         calls: Mutex<Vec<(String, String, Option<String>)>>,
+        byte_calls: Mutex<Vec<ByteCall>>,
     }
 
     impl FakeHttp {
@@ -788,6 +1012,7 @@ mod tests {
             Arc::new(Self {
                 responses: Mutex::new(responses.into()),
                 calls: Mutex::new(Vec::new()),
+                byte_calls: Mutex::new(Vec::new()),
             })
         }
     }
@@ -807,6 +1032,26 @@ mod tests {
                 url.to_string(),
                 body.map(ToOwned::to_owned),
             ));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(HttpError::Other("no more fake responses".into())))
+        }
+
+        fn post_bytes(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+            _connect_timeout_secs: u64,
+            _read_timeout_secs: u64,
+        ) -> Result<HttpResponse, HttpError> {
+            self.byte_calls.lock().unwrap().push(ByteCall {
+                url: url.to_string(),
+                headers: headers.to_vec(),
+                body: body.to_vec(),
+            });
             self.responses
                 .lock()
                 .unwrap()
@@ -1364,5 +1609,133 @@ mod tests {
         assert!(QuestionClass::Boolean.should_answer());
         assert!(!QuestionClass::Unsupported.should_answer());
         assert!(!QuestionClass::NotQuestion.should_answer());
+    }
+
+    #[test]
+    fn ocr_url_normalizes_trailing_slash_and_v1() {
+        assert_eq!(
+            ocr_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            ocr_url("https://api.deepseek.com/"),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            ocr_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            ocr_url("  https://api.deepseek.com/v1/  "),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+    }
+
+    #[test]
+    fn build_multipart_contains_only_purpose_and_file() {
+        let png = [0x89u8, 0x50, 0x4E, 0x47];
+        let body = build_multipart("TESTBOUNDARY", "text_recognition", "screen.png", "image/png", &png);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--TESTBOUNDARY\r\n"));
+        assert!(text.contains("name=\"purpose\"\r\n\r\ntext_recognition\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"screen.png\"\r\nContent-Type: image/png\r\n\r\n"));
+        assert!(text.ends_with("\r\n--TESTBOUNDARY--\r\n"));
+        assert_eq!(text.matches("Content-Disposition:").count(), 2);
+        assert!(body.windows(png.len()).any(|w| w == png));
+    }
+
+    #[test]
+    fn clean_ocr_text_strips_det_blocks_and_tags() {
+        let raw = "  <|ref|>title<|/ref|><|det|>[[10,20,30,40]]<|/det|>题目：1+1=？\n<｜ref｜>text<｜/ref｜><｜det｜>[[1,2]]<｜/det｜>A. 2  ";
+        assert_eq!(clean_ocr_text(raw), "题目：1+1=？\nA. 2");
+    }
+
+    #[test]
+    fn parse_extracted_question_variants() {
+        assert_eq!(parse_extracted_question("[[NO]]"), None);
+        assert_eq!(parse_extracted_question("**[[no]]**"), None);
+        assert_eq!(parse_extracted_question("`[[NO]]`\n无题目"), None);
+        assert_eq!(parse_extracted_question("   \n  "), None);
+        assert_eq!(
+            parse_extracted_question("<think>分析</think>\n[[NO]]"),
+            None
+        );
+        assert_eq!(
+            parse_extracted_question("<think>分析</think>\n题目正文\nA. 1"),
+            Some("题目正文\nA. 1".to_string())
+        );
+        assert_eq!(
+            parse_extracted_question("```text\n题目正文\nA. 1\n```"),
+            Some("题目正文\nA. 1".to_string())
+        );
+        assert_eq!(
+            parse_extracted_question("写一个函数\n```\nint f();\n```\n要求 O(n)"),
+            Some("写一个函数\n```\nint f();\n```\n要求 O(n)".to_string())
+        );
+    }
+
+    #[test]
+    fn ocr_image_joins_pages_and_checks_key_and_status() {
+        let body = "\n\n".to_string()
+            + &json!({
+                "pages": [
+                    {"index": 0, "text": "<|det|>[[0]]<|/det|>第一页", "finish_reason": "stop"},
+                    {"index": 1, "text": "第二页", "finish_reason": "length"}
+                ]
+            })
+            .to_string();
+        let http = FakeHttp::new(vec![ok_json(&body)]);
+        let mut cfg = config();
+        cfg.ocr_api_key = "sk-ocr-only".to_string();
+        let client = AIClient::with_http(cfg, http.clone(), 0);
+        let text = client.ocr_image(b"\x89PNG").unwrap();
+        assert_eq!(text, "第一页\n第二页");
+
+        let byte_calls = http.byte_calls.lock().unwrap();
+        assert_eq!(byte_calls.len(), 1);
+        assert_eq!(byte_calls[0].url, "https://api.deepseek.com/v1/tools/ocr");
+        assert!(byte_calls[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer sk-ocr-only"));
+        drop(byte_calls);
+
+        let err_http = FakeHttp::new(vec![Ok(HttpResponse {
+            status: 500,
+            body: r#"{"error":{"message":"ocr boom"}}"#.to_string(),
+            retry_after: None,
+        })]);
+        let client_err = AIClient::with_http(config(), err_http, 0);
+        let err = client_err.ocr_image(b"png").unwrap_err();
+        assert!(err.contains("500") && err.contains("ocr boom"), "err={err}");
+
+        let mut no_key_cfg = config();
+        no_key_cfg.api_key.clear();
+        no_key_cfg.ocr_api_key.clear();
+        let no_key_http = FakeHttp::new(vec![]);
+        let client_no_key = AIClient::with_http(no_key_cfg, no_key_http.clone(), 0);
+        assert!(client_no_key.ocr_image(b"png").is_err());
+        assert!(no_key_http.byte_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn extract_question_uses_extract_prompt_and_returns_option() {
+        let http = FakeHttp::new(vec![
+            ok_json(&chat_body("单选题\nA. 1\nB. 2")),
+            ok_json(&chat_body("[[NO]]")),
+        ]);
+        let client = AIClient::with_http(config(), http.clone(), 0);
+        assert_eq!(
+            client.extract_question("导航 倒计时 单选题 A. 1 B. 2").unwrap(),
+            Some("单选题\nA. 1\nB. 2".to_string())
+        );
+        assert_eq!(client.extract_question("桌面图标").unwrap(), None);
+
+        let calls = http.calls.lock().unwrap();
+        let sent: Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        assert_eq!(sent["temperature"], 0.0);
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("题目提取器"));
+        assert!(!system.contains("题目识别器"));
     }
 }
